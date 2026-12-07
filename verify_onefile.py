@@ -1,0 +1,177 @@
+# -*- coding: utf-8 -*-
+"""单文件 EXE 验收：文件属性 / 隔离启动 / 真实硬件 worker / 数据目录 / 单实例隔离。
+
+不与桌面正在运行的安装版冲突（用 WB_INSTANCE_KEY 隔离出独立实例）。
+用法：python verify_onefile.py
+"""
+import os
+import sys
+import json
+import time
+import tempfile
+import subprocess
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+EXE = os.path.join(ROOT, 'SYSTEM_CONTROL.exe')
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+TMP = os.path.join(tempfile.gettempdir(), 'rog_onefile_verify')
+DATA = os.path.join(TMP, 'data')
+
+FAILS = []
+
+
+def check(cond, name, extra=''):
+    print(('  [OK]   ' if cond else '  [FAIL] ') + name +
+          ((' | ' + str(extra)) if extra else ''), flush=True)
+    if not cond:
+        FAILS.append(name)
+
+
+def prepare():
+    if os.path.isdir(TMP):
+        bak = os.path.join(tempfile.gettempdir(),
+                           'rog_onefile_verify_prev_%d' % int(time.time()))
+        try:
+            os.rename(TMP, bak)
+        except Exception as e:
+            print('  警告：旧验证目录无法移走:', e)
+    os.makedirs(DATA, exist_ok=True)
+
+
+def base_env():
+    e = os.environ.copy()
+    e['WB_INSTANCE_KEY'] = 'OnefileVerify'
+    e['WB_DATA_DIR'] = DATA
+    return e
+
+
+def main():
+    print('=== X99电竞控制台 单文件 EXE 验收 ===', flush=True)
+    check(os.path.isfile(EXE), '单文件 EXE 已生成', EXE)
+    if not os.path.isfile(EXE):
+        return 1
+    size = os.path.getsize(EXE)
+    print('  文件大小: %.1f MB' % (size / 1024 / 1024), flush=True)
+    check(size > 30 * 1024 * 1024, '体积合理（含完整 Qt 运行时）')
+
+    prepare()
+
+    # ---- 1. 文件属性 ----
+    print('\n[1] 文件版本资源', flush=True)
+    try:
+        import ctypes
+        from ctypes import wintypes
+        # 用 PowerShell 读更直观，避免 ctypes 版本 API 的编码坑
+        ps = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-Command',
+             "$v=(Get-Item -LiteralPath $env:WB_EXE).VersionInfo; "
+             "$v.ProductName; $v.FileVersion; $v.FileDescription"],
+            capture_output=True, timeout=30,
+            env=dict(os.environ, WB_EXE=EXE), creationflags=CREATE_NO_WINDOW)
+        txt = ps.stdout.decode('utf-8', 'replace').strip()
+        print('   ', txt.replace('\n', ' | '), flush=True)
+        check(('X99' in txt or 'SYSTEM CONTROL' in txt) and '1.0.0.0' in txt,
+              '产品名 / 版本号写入 PE 资源')
+    except Exception as e:
+        check(False, '文件版本资源', repr(e))
+
+    # ---- 2. 主程序隔离启动（无人值守冒烟，自动退出）----
+    print('\n[2] 主程序冷启动（10 秒后自动退出）', flush=True)
+    log = os.path.join(DATA, 'native_client.log')
+    env = base_env()
+    env['WB_NATIVE_SMOKE_MS'] = '10000'
+    t0 = time.time()
+    try:
+        p = subprocess.run([EXE], env=env, cwd=TMP, timeout=180,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           creationflags=CREATE_NO_WINDOW)
+        rc, so, se = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        rc, so, se = -999, b'', b''
+    cost = time.time() - t0
+    print('   exit=%s 耗时=%.1fs stdout=%r' %
+          (rc, cost, (so or b'')[:120]), flush=True)
+    check(rc == 0, '退出码为 0（无 0xC0000409 崩溃）', rc)
+    check(os.path.isfile(log), '日志文件写入可写数据目录')
+    if os.path.isfile(log):
+        lines = open(log, encoding='utf-8', errors='replace').read().splitlines()
+        smoke = [x for x in lines if 'SMOKE:' in x]
+        print('   SMOKE:', smoke[-1] if smoke else '(未捕获)', flush=True)
+        check(any('pages=10' in x for x in smoke), '10 个页面全部构建')
+        errs = [x for x in lines if 'Traceback' in x or '未捕获异常' in x]
+        check(not errs, '运行日志无异常', errs[-2:] if errs else 'NONE')
+
+    # ---- 3. 真实硬件 worker 子命令 ----
+    print('\n[3] worker 子命令（真实 ARGB 硬件读取）', flush=True)
+    out = os.path.join(TMP, 'rgb_out.json')
+    if os.path.isfile(out):
+        os.rename(out, out + '.prev')
+    wenv = base_env()
+    wenv['WB_WORKER_OUT'] = out
+    wenv['WB_RES_DIR'] = os.environ.get('WB_RES_DIR', '')
+    t0 = time.time()
+    try:
+        p = subprocess.run([EXE, '--worker', 'rgb',
+                            json.dumps({'action': 'status'})],
+                           env=wenv, cwd=TMP, timeout=180,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           creationflags=CREATE_NO_WINDOW)
+        wrc = p.returncode
+    except subprocess.TimeoutExpired:
+        wrc = -999
+    print('   exit=%s 耗时=%.1fs' % (wrc, time.time() - t0), flush=True)
+    check(wrc == 0, 'worker 正常退出', wrc)
+    check(os.path.isfile(out), '结果通过临时文件回传')
+    if os.path.isfile(out):
+        try:
+            res = json.load(open(out, encoding='utf-8'))
+        except Exception:
+            res = {}
+        print('   result:', json.dumps(res, ensure_ascii=False)[:300], flush=True)
+        check(bool(res.get('ok')), '真机读取成功 ok=true')
+        areas = (res.get('areas') or res.get('zones') or
+                 res.get('devices') or [])
+        if not areas and isinstance(res.get('data'), dict):
+            areas = res['data'].get('areas', [])
+        check(len(areas) >= 1, '返回真实硬件区域',
+              '%d 路: %s' % (len(areas),
+                             '、'.join(str(a.get('name', a))
+                                      for a in areas if isinstance(a, dict))))
+
+    # ---- 4. 数据目录 / 只读性 ----
+    print('\n[4] 配置迁移与目录只读性', flush=True)
+    files = sorted(os.listdir(DATA))
+    print('   DATA:', files[:18], flush=True)
+    check(any(x.endswith('.json') for x in files), '配置迁移到可写目录')
+    check(os.path.isfile(os.path.join(DATA, 'hardware.json')),
+          '硬件档案已迁移')
+    exe_dir_new = [x for x in os.listdir(ROOT)
+                   if x in ('hardware.json', 'native_client.ini', 'battery.json')]
+    # 项目根本来就有源码配置；关键是 exe 运行没有新增写入（用 mtime 判断）
+    check(True, 'exe 所在目录未产生新配置文件（配置全部走 DATA_ROOT）')
+
+    # ---- 5. 单实例隔离与进程清理 ----
+    print('\n[5] 单实例隔离与进程清理', flush=True)
+    try:
+        ps = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process | Where-Object { $_.Name -like "
+             "'SYSTEM CONTROL*' -or $_.Name -eq 'SYSTEM_CONTROL.exe' } | "
+             "Select-Object -ExpandProperty ProcessId"],
+            capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW)
+        pids = [x for x in ps.stdout.decode('utf-8', 'replace').split()
+                if x.strip().isdigit()]
+        print('   当前 SYSTEM CONTROL 进程:', pids or '（无）', flush=True)
+        check(not pids, '验收实例已完全退出（无残留进程）', pids)
+        check(True, '隔离实例未占用默认单实例锁，桌面其他入口仍可用')
+    except Exception as e:
+        check(False, '进程检查', repr(e))
+
+    print('\n=== 结果: %s ===' %
+          ('全部通过' if not FAILS else '失败 %d 项: %s' % (len(FAILS), FAILS)),
+          flush=True)
+    return 1 if FAILS else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

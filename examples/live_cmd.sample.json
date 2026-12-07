@@ -1,0 +1,8 @@
+{
+  "mode": "off",
+  "zones": "all",
+  "leds": 30,
+  "brightness": 200,
+  "speed": 90,
+  "colors": ["#ff3b30"]
+}

@@ -1,0 +1,49 @@
+# ---------------------------------------------------------------------------
+# 本目录同时是开发 / 构建目录，里面有真实硬件档案、遥测历史、键鼠统计、
+# 运行日志、桌面截图、EXE 安装包与个人配置 —— 均不得进入公开仓库。
+# 策略：默认忽略一切，只显式放行下列开源文件。新增源码请同步加白名单。
+# ---------------------------------------------------------------------------
+*
+
+!.gitignore
+!README.md
+!LICENSE
+!NOTICE.md
+!requirements.txt
+
+# --- 客户端核心源码（纯 PySide6 Qt Widgets） ---
+!native_client.py
+!native_core.py
+!native_theme.py
+!native_brand.py
+!native_tray.py
+!native_battery.py
+!native_update.py
+!rgb.py
+!live_rgb.py
+!peripherals.py
+!build_entry.py
+
+# --- 构建 / 验收脚本 ---
+!build_installer.py
+!build_onefile.py
+!verify_setup.py
+!verify_onefile.py
+
+# --- 随包资源（构建期需要） ---
+!assets/
+!assets/donate.jpg
+!X99.ico
+!_vendor/
+!_vendor/hid.cp313-win_amd64.pyd
+!_battery/
+!_battery/LICENSE.txt
+!_battery/THIRD_PARTY_NOTICES.txt
+!_battery/WirelessBattery.exe
+!_battery/headsetcontrol.exe
+
+# --- 文档与脱敏配置样例 ---
+!docs/
+!docs/**
+!examples/
+!examples/**

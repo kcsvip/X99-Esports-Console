@@ -1,0 +1,82 @@
+{
+  "host": "X99-DEMO-PC",
+  "user": "demo",
+  "profileName": "示例主机",
+  "os": {
+    "caption": "Windows 11 专业版",
+    "version": "10.0.22631",
+    "architecture": "64 位",
+    "build": "22631",
+    "lastBoot": "2026/01/01 00:00:00"
+  },
+  "cpu": {
+    "name": "Intel Xeon E5-26xx v3 @ 2.40GHz",
+    "vendor": "GenuineIntel",
+    "cores": 12,
+    "threads": 24,
+    "baseClock": 2.4,
+    "socket": "SOCKET 0"
+  },
+  "gpu": {
+    "name": "Example Graphics Adapter",
+    "vramGB": 8,
+    "driver": "1.0.0",
+    "resolution": "1920x1080",
+    "secondary": ""
+  },
+  "motherboard": {
+    "manufacturer": "JGINYUE",
+    "model": "X99M GAMING D3/ARGB",
+    "version": "1.0"
+  },
+  "memory": {
+    "totalBytes": 34359738368,
+    "totalGB": 32,
+    "speed": 2133,
+    "type": "DDR4",
+    "modules": [
+      {
+        "manufacturer": "Example",
+        "part": "DEMO-8G",
+        "capacityGB": 8,
+        "speed": 2133
+      }
+    ]
+  },
+  "storage": [
+    {
+      "name": "Example NVMe SSD",
+      "type": "NVMe",
+      "capacityGB": 1000,
+      "health": "正常"
+    }
+  ],
+  "audio": "Example HD Audio",
+  "network": [
+    {
+      "name": "Example Ethernet",
+      "speed": "1 Gbps",
+      "status": "已连接"
+    }
+  ],
+  "power": {
+    "active": "平衡",
+    "schemes": [
+      {
+        "name": "平衡",
+        "guid": "{381B4222-F694-41F0-9685-FF5BB260DF2E}"
+      },
+      {
+        "name": "高性能",
+        "guid": "{8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C}"
+      }
+    ]
+  },
+  "sensors": {
+    "temperature": "hwmon",
+    "fanSpeed": "hwmon",
+    "gpuCounter": "PowerShell 性能计数器",
+    "argb": "USB HID 1A86:E30B"
+  },
+  "source": "sample"
+}

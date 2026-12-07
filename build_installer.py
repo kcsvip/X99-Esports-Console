@@ -1,0 +1,305 @@
+# -*- coding: utf-8 -*-
+"""X99电竞控制台 安装包一键构建脚本。
+
+流程：
+  1. 生成多尺寸 .ico 安装包图标与随包说明文本
+  2. PyInstaller 把纯 Qt 客户端打成免 Python 依赖的 onedir
+  3. Inno Setup 编译成单个可双击的中文安装程序
+
+用法（在项目根目录）：python build_installer.py
+"""
+import os
+import sys
+import time
+import struct
+import subprocess
+
+import native_update as up
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BUILD = os.path.join(ROOT, '_build')
+DIST = os.path.join(ROOT, 'dist')
+APPDIR = os.path.join(DIST, 'SYSTEM CONTROL')
+OUT = ROOT
+PYI = os.path.join(os.path.dirname(sys.executable), 'Scripts', 'pyinstaller.exe')
+ISCC = os.path.join(os.path.expanduser('~'), '.workbuddy', 'tools',
+                    'InnoSetup6', 'ISCC.exe')
+VERSION = up.APP_VERSION          # 版本号唯一来源：native_update.py
+
+
+def ensure_dirs():
+    for d in (BUILD, OUT):
+        os.makedirs(d, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# 1. 图标与说明文本
+# ---------------------------------------------------------------------------
+def make_icon():
+    """X99 电竞风多尺寸 .ico（与运行时图标同源，见 native_brand.py）。"""
+    from PySide6.QtWidgets import QApplication
+    _app = QApplication.instance() or QApplication([])   # QPixmap 需要应用实例
+    import native_brand as brandmod
+    path = os.path.join(BUILD, 'setup.ico')
+    brandmod.write_ico(path)
+    # 独立图标文件随包安装：快捷方式显式指向它，避免 Windows 沿用旧图标缓存
+    import shutil
+    standalone = os.path.join(ROOT, 'X99.ico')
+    shutil.copy2(path, standalone)
+    print('[1/4] X99 图标已生成:', path, os.path.getsize(path), 'bytes',
+          '| 独立图标:', standalone)
+    return path
+
+
+LICENSE_TEXT = """X99电竞控制台 · 安装许可说明
+
+本软件是开源的本机硬件控制台（作者 Kcs，GPL-3.0），全部数据仅保存在本机，
+不联网上传、不采集按键内容。仅当你主动点击「检查更新」或「下载新版本」时，
+才会访问 GitHub 公开 Release API / 下载服务器，且不会上传任何本机数据。
+
+随附第三方组件：
+  * Wireless-Device-Battery-Monitor (WirelessBattery.exe, v1.0.1)
+    作者 lanseria，GPL-3.0-or-later。
+    完整许可见安装目录下 LICENSE.txt，源码地址：
+    https://github.com/lanseria/Wireless-Device-Battery-Monitor
+    本安装包仅原样附带其官方便携版可执行文件，未修改其源码。
+  * PySide6 (Qt for Python) —— LGPLv3 / GPL，详见 Qt 官方许可。
+  * pyserial —— BSD-3-Clause。
+  * hidapi —— 由其项目许可条款约束。
+
+点击「我接受」即表示你同意上述条款并开始安装。
+"""
+
+README_TEXT = """X99电竞控制台  v%s
+========================================
+
+【这是什么】
+纯 Qt 原生桌面客户端：硬件监控、ARGB 灯效、风扇调速、智能风扇、
+场景联动、历史曲线、外设统计、系统状态栏、无线设备电量。
+零 Web、零 Node、零浏览器、无需本机安装 Python。
+
+【安装位置】
+默认安装到当前用户目录：%%LOCALAPPDATA%%\\Programs\\SYSTEM CONTROL
+（无需管理员权限）。可在安装向导里更改。
+
+【配置与日志位置】
+%%LOCALAPPDATA%%\\SYSTEM CONTROL\\
+所有配置、历史、日志都写在这里，程序目录保持只读，
+卸载时不会删除你的个人配置。
+
+【首次使用提示】
+1. 温度 / 风扇控制依赖本机「X99 控制台」的硬件监控程序，
+   若未运行，可在「总览」或「散热」页点「启动硬件监控」。
+2. Windows 11 默认会把新托盘图标收进任务栏 ^ 溢出区，
+   点 ^ 把 X99电竞控制台 拖出来即可常驻显示。
+3. 状态栏图标指标、开机自启、悬浮窗在「系统监控」页设置。
+
+【卸载】
+开始菜单 → X99电竞控制台 → 卸载，或「设置 → 应用 → 已安装的应用」。
+卸载会移除程序文件与快捷方式，保留 %%LOCALAPPDATA%%\\SYSTEM CONTROL 下的配置。
+
+【作者与源码】
+作者：Kcs
+开源仓库：%s（GPL-3.0）
+软件内「设置关于 → 检查更新」会自动读取该仓库的 Release；
+「支持作者 · 捐赠」里附支付宝 / 微信收款码，点击查看大图。
+
+【第三方许可】
+第三方组件许可见 LICENSE.txt。
+""" % (VERSION, up.REPO_URL)
+
+
+def write_texts():
+    for name, text in (('许可说明.txt', LICENSE_TEXT),
+                       ('安装说明.txt', README_TEXT)):
+        p = os.path.join(BUILD, name)
+        with open(p, 'w', encoding='utf-8-sig') as f:
+            f.write(text)
+    # 随包完整 GPL 许可
+    src = os.path.join(ROOT, '_battery', 'LICENSE.txt')
+    dst = os.path.join(BUILD, 'LICENSE.txt')
+    if os.path.isfile(src):
+        import shutil
+        shutil.copy2(src, dst)
+    print('[1/4] 说明与许可文本已生成')
+
+
+# ---------------------------------------------------------------------------
+# 2. PyInstaller
+# ---------------------------------------------------------------------------
+def _prepare_dist():
+    """旧构建只重命名、不删除（批量删除会被构建环境保护拦截）。
+
+    移到系统临时目录后，项目里始终只保留一份最新 onedir。
+    """
+    if not os.path.isdir(APPDIR):
+        return
+    import tempfile
+    bak = os.path.join(tempfile.gettempdir(),
+                       'rog_build_prev_%d' % int(time.time()))
+    try:
+        os.rename(APPDIR, bak)
+        print('    旧构建已移至临时目录:', bak)
+    except Exception as e:
+        raise RuntimeError(
+            '无法移走旧构建目录（请手动重命名 dist/SYSTEM CONTROL）: %s' % e)
+
+
+def run_pyinstaller():
+    if not os.path.isfile(PYI):
+        raise RuntimeError('未找到 pyinstaller.exe: %s' % PYI)
+    # 先自行清空输出目录，避免 PyInstaller COLLECT 阶段的批量删除被拦截
+    _prepare_dist()
+    cfg_names = ('hardware.json', 'autofan.json', 'history.json',
+                 'scene-active.json', 'telemetry.json', 'live_cmd.json',
+                 'live_status.json', 'peripherals.json',
+                 'peripherals_config.json', 'native_prefs.json',
+                 'native_client.ini', 'battery.json')
+    cmd = [PYI, '--noconfirm', '--clean', '--windowed',
+           '--name', 'SYSTEM CONTROL',
+           '--distpath', DIST,
+           '--workpath', os.path.join(BUILD, 'work'),
+           '--specpath', BUILD,
+           '--icon', os.path.join(BUILD, 'setup.ico'),
+           '--add-binary', os.path.join(ROOT, '_vendor',
+                                        'hid.cp313-win_amd64.pyd') + ';.',
+           '--add-data', os.path.join(ROOT, '_battery') + ';_battery']
+    for n in cfg_names:
+        p = os.path.join(ROOT, n)
+        if os.path.isfile(p):
+            cmd += ['--add-data', p + ';.']
+    # 关于页捐赠收款码：随包资源，安装版从 _MEIPASS 读取；
+    # 开源仓库只保留 assets/donate.jpg，clone 后也能直接构建
+    donate = os.path.join(ROOT, 'donate.jpg')
+    if not os.path.isfile(donate):
+        donate = os.path.join(ROOT, 'assets', 'donate.jpg')
+    if os.path.isfile(donate):
+        cmd += ['--add-data', donate + ';.']
+    for m in ('native_core', 'native_theme', 'native_battery', 'native_tray',
+              'native_brand', 'native_update', 'rgb', 'live_rgb', 'peripherals', 'serial',
+              'serial.tools.list_ports'):
+        cmd += ['--hidden-import', m]
+    for m in ('PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
+              'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',
+              'PySide6.QtPdf', 'PySide6.QtPdfWidgets',
+              'PySide6.QtQuick', 'PySide6.QtQml', 'PySide6.Qt3DCore',
+              'PySide6.QtMultimedia', 'PySide6.QtMultimediaWidgets',
+              'PySide6.QtCharts', 'PySide6.QtDataVisualization',
+              'PySide6.QtBluetooth', 'PySide6.QtSensors',
+              'PySide6.QtSerialPort', 'PySide6.QtPositioning'):
+        cmd += ['--exclude-module', m]
+    cmd.append(os.path.join(ROOT, 'build_entry.py'))
+    print('[2/4] PyInstaller 开始打包（约 1-3 分钟）...')
+    r = subprocess.run(cmd, cwd=ROOT, timeout=900)
+    if r.returncode != 0:
+        raise RuntimeError('PyInstaller 失败 rc=%s' % r.returncode)
+    exe = os.path.join(APPDIR, 'SYSTEM CONTROL.exe')
+    if not os.path.isfile(exe):
+        raise RuntimeError('未生成主程序: %s' % exe)
+    total = sum(os.path.getsize(os.path.join(d, f))
+                for d, _, fs in os.walk(APPDIR) for f in fs)
+    print('[2/4] onedir 完成: %s (%.1f MB)' % (exe, total / 1024 / 1024))
+
+
+# ---------------------------------------------------------------------------
+# 3. Inno Setup 脚本 + 编译
+# ---------------------------------------------------------------------------
+ISS = r'''#define MyAppName "X99电竞控制台"
+#define MyAppVersion "1.0.0"
+#define MyAppExeName "SYSTEM CONTROL.exe"
+#define MyAppId "{{7F2C9B41-3E58-4C0A-9D6E-8B1A5F73C204}}"
+
+[Setup]
+AppId={#MyAppId}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher=X99电竞控制台
+DefaultDirName={localappdata}\Programs\SYSTEM CONTROL
+DefaultGroupName=SYSTEM CONTROL
+DisableProgramGroupPage=yes
+LicenseFile=许可说明.txt
+InfoBeforeFile=安装说明.txt
+OutputBaseFilename=SYSTEM_CONTROL_Setup_1.0.0
+SetupIconFile=setup.ico
+UninstallDisplayIcon={app}\X99.ico
+UninstallDisplayName=X99电竞控制台
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
+VersionInfoVersion=1.0.0.0
+VersionInfoProductName=X99电竞控制台
+VersionInfoDescription=本机硬件控制台 纯 Qt 客户端
+VersionInfoCompany=X99电竞控制台
+ShowLanguageDialog=no
+DisableDirPage=no
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: unchecked
+Name: "startupicon"; Description: "开机自动启动控制台"; GroupDescription: "附加任务:"; Flags: unchecked
+
+[Files]
+Source: "..\dist\SYSTEM CONTROL\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "安装说明.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\X99.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\X99电竞控制台"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\X99.ico"; IconIndex: 0; WorkingDir: "{app}"
+Name: "{group}\安装说明"; Filename: "{app}\安装说明.txt"
+Name: "{group}\卸载 X99电竞控制台"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\X99电竞控制台"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\X99.ico"; IconIndex: 0; Tasks: desktopicon; WorkingDir: "{app}"
+Name: "{userstartup}\X99电竞控制台"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\X99.ico"; IconIndex: 0; Tasks: startupicon; WorkingDir: "{app}"
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 X99电竞控制台"; Flags: nowait postinstall skipifsilent unchecked
+
+[UninstallDelete]
+Type: files; Name: "{userstartup}\X99电竞控制台.lnk"
+Type: files; Name: "{autodesktop}\X99电竞控制台.lnk"
+; 兼容历代旧名，避免升级/卸载后残留旧图标
+Type: files; Name: "{userstartup}\本机控制台.lnk"
+Type: files; Name: "{userstartup}\X99控制台.lnk"
+Type: files; Name: "{autodesktop}\SYSTEM CONTROL.lnk"
+Type: files; Name: "{autodesktop}\X99控制台.lnk"
+Type: files; Name: "{group}\SYSTEM CONTROL 本机控制台.lnk"
+'''
+
+
+def run_inno():
+    if not os.path.isfile(ISCC):
+        raise RuntimeError('未找到 ISCC.exe: %s' % ISCC)
+    iss = os.path.join(BUILD, 'installer.iss')
+    with open(iss, 'w', encoding='utf-8-sig') as f:
+        f.write(ISS)
+    print('[3/4] Inno Setup 开始编译安装包...')
+    r = subprocess.run([ISCC, '/Q', '/O' + OUT, iss], cwd=BUILD, timeout=900)
+    if r.returncode != 0:
+        raise RuntimeError('Inno Setup 编译失败 rc=%s' % r.returncode)
+    out = os.path.join(OUT, 'SYSTEM_CONTROL_Setup_1.0.0.exe')
+    if not os.path.isfile(out):
+        raise RuntimeError('未生成安装包: %s' % out)
+    print('[4/4] 安装包完成: %s (%.1f MB)' %
+          (out, os.path.getsize(out) / 1024 / 1024))
+    return out
+
+
+def main():
+    ensure_dirs()
+    make_icon()
+    write_texts()
+    run_pyinstaller()
+    out = run_inno()
+    print('\nDONE ->', out)
+
+
+if __name__ == '__main__':
+    main()

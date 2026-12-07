@@ -1,0 +1,12 @@
+# X99电竞控制台 · 源码运行 / 打包依赖（Windows x64, Python 3.13）
+PySide6>=6.8
+pyserial>=3.5
+pyinstaller>=6.0
+
+# 说明：
+# * USB HID 绑定使用仓库自带的 _vendor/hid.cp313-win_amd64.pyd
+#   （CPython 3.13 / win_amd64），无需 pip 安装 hid 包；
+#   更换 Python 版本请从 https://github.com/libusb/hidapi 重新编译对应 .pyd。
+# * 构建安装包还需要本机安装 Inno Setup 6（ISCC.exe），见 build_installer.py。
+# * 源码版读取本机 %LOCALAPPDATA%\X99控制台\data\ 下的 hwmon*.json；
+#   无对应硬件时界面显示 --，不会崩溃。

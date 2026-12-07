@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "curve": "balanced",
+  "source": "cpu_package",
+  "intervalMs": 5000,
+  "custom": [[25, 20], [50, 20], [55, 78], [90, 100]]
+}
