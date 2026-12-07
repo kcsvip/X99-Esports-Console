@@ -179,11 +179,13 @@ def main():
     # ---- 5. 单实例隔离与进程清理 ----
     print('\n[5] 单实例隔离与进程清理', flush=True)
     try:
-        out = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'],
-                             capture_output=True, text=True, timeout=30,
+        raw = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'],
+                             capture_output=True, timeout=30,
                              creationflags=CREATE_NO_WINDOW).stdout
+        # 中文 Windows 的 tasklist 输出是 GBK，手动解码避免 utf-8 读取线程报错
+        out = (raw or b'').decode('gbk', 'replace')
         pids = []
-        for line in (out or '').splitlines():
+        for line in out.splitlines():
             if 'SYSTEM CONTROL' in line or 'SYSTEM_CONTROL' in line:
                 cols = line.split('","')
                 if len(cols) > 1:
