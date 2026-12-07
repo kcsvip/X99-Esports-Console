@@ -45,5 +45,7 @@
 # --- 文档与脱敏配置样例 ---
 !docs/
 !docs/**
+!docs/screenshots/
+!docs/screenshots/*.png
 !examples/
 !examples/**

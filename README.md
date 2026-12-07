@@ -5,6 +5,22 @@
 
 为 X99 平台（精粤 X99M GAMING D3/ARGB 等）本机硬件写的控制台：温度、风扇、ARGB 灯效、外设、电源、场景与状态栏托盘，全部在本地读写，**不是模拟数据**。
 
+## 界面预览
+
+下图是真机界面（已脱敏：主机名、用户名、本机路径均已替换）：
+
+![X99电竞控制台 · 六页界面总览](docs/screenshots/00-all-pages.png)
+
+| 总览 · 实时监控 | ARGB 灯效 · 33 组预设 |
+| --- | --- |
+| ![总览](docs/screenshots/01-overview.png) | ![ARGB 灯效](docs/screenshots/03-argb.png) |
+
+| 动态特效 · 逐帧灯珠预览 | 设置关于 · 作者 / 捐赠 / 自动更新 |
+| --- | --- |
+| ![动态特效](docs/screenshots/04-effects.png) | ![设置关于](docs/screenshots/06-about.png) |
+
+更多页面（散热控制、外设中心等）见 [`docs/screenshots/`](docs/screenshots/)。
+
 ## 功能
 
 | 页面 | 内容 |
@@ -91,7 +107,8 @@ native_update.py     GitHub Release 检查 / 版本比较 / 下载（零 Qt 依�
 rgb.py / live_rgb.py / peripherals.py   三个硬件 worker
 build_*.py           打包脚本   verify_*.py  验收脚本
 assets/donate.jpg    捐赠收款码
-examples/            脱敏配置样例   docs/  硬件接入说明
+docs/HARDWARE.md     硬件接入说明   docs/screenshots/  脱敏界面截图
+examples/            脱敏配置样例
 ```
 
 项目早期曾有 Web/Node 版与 Qt 外壳版，当前客户端不依赖它们，相关历史文件未纳入本仓库。
@@ -100,7 +117,7 @@ examples/            脱敏配置样例   docs/  硬件接入说明
 
 - 不采集按键内容，不上传任何数据，不写注册表以外的系统配置。
 - 唯一的网络访问是用户主动或启动时触发的「检查更新 / 下载新版本」，目标是 GitHub。
-- 仓库内 `examples/` 全是脱敏样例；真实硬件档案、遥测历史、日志、截图与 EXE 均被 `.gitignore` 排除。
+- 仓库内 `examples/` 全是脱敏样例；README 里的界面图是脱敏重生成的截图，真实硬件档案、遥测历史、日志与 EXE 均被 `.gitignore` 排除。
 
 ## 捐赠
 
