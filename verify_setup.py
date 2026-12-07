@@ -77,6 +77,8 @@ def main():
     log = os.path.join(DATA, 'native_client.log')
     env = os.environ.copy()
     env['WB_DATA_DIR'] = DATA
+    # 与桌面常驻的安装版隔离单实例锁，避免冒烟进程直接唤起已有窗口退出
+    env['WB_INSTANCE_KEY'] = 'SetupVerify'
     env['WB_NATIVE_SMOKE_MS'] = '6000'
     r = run([EXE], timeout=60, env=env)
     check(r.returncode == 0, '主程序退出码 0（无 0xC0000409）',
@@ -102,6 +104,7 @@ def main():
     out = os.path.join(DATA, 'rgb_out.json')
     env2 = os.environ.copy()
     env2['WB_DATA_DIR'] = DATA
+    env2['WB_INSTANCE_KEY'] = 'SetupVerify'
     env2['WB_WORKER_OUT'] = out
     r = run([EXE, '--worker', 'rgb', json.dumps({'action': 'status'})],
             timeout=40, env=env2)
