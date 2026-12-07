@@ -62,6 +62,13 @@ def main():
                                       'WirelessBattery.exe')), '电量引擎已随包')
     check(os.path.isfile(os.path.join(INSTALL, '_internal',
                                       'hid.cp313-win_amd64.pyd')), 'HID 驱动已随包')
+    check(os.path.isfile(os.path.join(INSTALL, '_internal', 'donate.jpg')),
+          '关于页捐赠收款码已随包')
+    readme = open(os.path.join(INSTALL, '安装说明.txt'),
+                  encoding='utf-8-sig', errors='replace').read()
+    check('github.com/kcsvip/X99-Esports-Console' in readme,
+          '安装说明含开源仓库地址')
+    check('Kcs' in readme, '安装说明标注作者 Kcs')
 
     before = set(os.listdir(INSTALL))
 

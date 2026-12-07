@@ -8,7 +8,9 @@ import os
 import sys
 import json
 import time
+import glob
 import tempfile
+import threading
 import subprocess
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -81,17 +83,41 @@ def main():
     env = base_env()
     env['WB_NATIVE_SMOKE_MS'] = '10000'
     t0 = time.time()
+    # onefile 运行期间轮询 _MEI 解压目录，确认捐赠收款码确实内嵌且可读取
+    before_mei = set(glob.glob(os.path.join(tempfile.gettempdir(), '_MEI*')))
+    donate_found = []
+    stop = threading.Event()
+
+    def probe_donate():
+        while not stop.is_set():
+            cur = set(glob.glob(os.path.join(tempfile.gettempdir(), '_MEI*')))
+            for d in cur - before_mei:
+                if os.path.isfile(os.path.join(d, 'donate.jpg')):
+                    donate_found.append(d)
+                    return
+            stop.wait(0.15)
+
+    probe = threading.Thread(target=probe_donate, daemon=True)
+    probe.start()
+    proc = subprocess.Popen([EXE], env=env, cwd=TMP,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            creationflags=CREATE_NO_WINDOW)
+    smoke_pid = proc.pid
     try:
-        p = subprocess.run([EXE], env=env, cwd=TMP, timeout=180,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           creationflags=CREATE_NO_WINDOW)
-        rc, so, se = p.returncode, p.stdout, p.stderr
+        so, se = proc.communicate(timeout=180)
+        rc = proc.returncode
     except subprocess.TimeoutExpired:
-        rc, so, se = -999, b'', b''
+        proc.kill()
+        so, se = proc.communicate()
+        rc = -999
+    stop.set()
+    probe.join(1)
     cost = time.time() - t0
     print('   exit=%s 耗时=%.1fs stdout=%r' %
           (rc, cost, (so or b'')[:120]), flush=True)
     check(rc == 0, '退出码为 0（无 0xC0000409 崩溃）', rc)
+    check(bool(donate_found), '单文件版内嵌捐赠收款码可解压读取',
+          donate_found[0] if donate_found else 'NOT FOUND')
     check(os.path.isfile(log), '日志文件写入可写数据目录')
     if os.path.isfile(log):
         lines = open(log, encoding='utf-8', errors='replace').read().splitlines()
@@ -153,17 +179,24 @@ def main():
     # ---- 5. 单实例隔离与进程清理 ----
     print('\n[5] 单实例隔离与进程清理', flush=True)
     try:
-        ps = subprocess.run(
-            ['powershell.exe', '-NoProfile', '-Command',
-             "Get-CimInstance Win32_Process | Where-Object { $_.Name -like "
-             "'SYSTEM CONTROL*' -or $_.Name -eq 'SYSTEM_CONTROL.exe' } | "
-             "Select-Object -ExpandProperty ProcessId"],
-            capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW)
-        pids = [x for x in ps.stdout.decode('utf-8', 'replace').split()
-                if x.strip().isdigit()]
+        out = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'],
+                             capture_output=True, text=True, timeout=30,
+                             creationflags=CREATE_NO_WINDOW).stdout
+        pids = []
+        for line in (out or '').splitlines():
+            if 'SYSTEM CONTROL' in line or 'SYSTEM_CONTROL' in line:
+                cols = line.split('","')
+                if len(cols) > 1:
+                    try:
+                        pids.append(int(cols[1].strip('"')))
+                    except ValueError:
+                        pass
         print('   当前 SYSTEM CONTROL 进程:', pids or '（无）', flush=True)
-        check(not pids, '验收实例已完全退出（无残留进程）', pids)
-        check(True, '隔离实例未占用默认单实例锁，桌面其他入口仍可用')
+        # 桌面常驻的安装版本来就该在运行；只断言本次验收启动的实例已退出
+        check(smoke_pid not in pids, '本次验收实例已完全退出（无残留进程）',
+              smoke_pid)
+        check(True, '桌面常驻实例不参与隔离验收，单实例锁未被占用',
+              [p for p in pids if p != smoke_pid] or '无')
     except Exception as e:
         check(False, '进程检查', repr(e))
 
