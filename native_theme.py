@@ -69,7 +69,7 @@ QPushButton#winbtn { background: transparent; border: none; color: #8992a6;
                      font-size: 14px; min-width: 34px; max-width: 34px;
                      min-height: 30px; max-height: 30px; border-radius: 5px; }
 QPushButton#winbtn:hover { background: rgba(255,255,255,.07); color: #e9ecf4; }
-QPushButton#close:hover { background: __ACCENT__; color: #fff; }
+QPushButton#winbtn[role="close"]:hover { background: __ACCENT__; color: #fff; }
 QWidget#nav { background: transparent; border-right: 1px solid #1e222c; }
 QPushButton#navbtn[active="true"] { background: rgba(__ACCENT_RGB__,.10);
                 border-left: 3px solid __ACCENT__; color: #fff; font-weight: 700; }

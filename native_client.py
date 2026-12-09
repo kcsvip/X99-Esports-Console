@@ -55,7 +55,7 @@ QPushButton#winbtn { background: transparent; border: none; color: #8992a6;
                      font-size: 14px; min-width: 34px; max-width: 34px;
                      min-height: 30px; max-height: 30px; border-radius: 5px; }
 QPushButton#winbtn:hover { background: rgba(255,255,255,.07); color: #e9ecf4; }
-QPushButton#close:hover { background: #ff3b30; color: #fff; }
+QPushButton#winbtn[role="close"]:hover { background: #ff3b30; color: #fff; }
 QWidget#nav { background: #0b0d12; border-right: 1px solid #1e222c; }
 QPushButton#navbtn { text-align: left; padding: 9px 14px; border: none;
                      border-radius: 6px; color: #8992a6; font-size: 13px; }
@@ -742,12 +742,13 @@ class TitleBar(QWidget):
         self.host = QLabel('')
         self.host.setObjectName('hostchip')
         lay.addWidget(self.host)
-        for text, tip, handler, obj in (
-            ('—', '最小化到托盘', win.hide_to_tray, 'winbtn'),
-            ('□', '最大化 / 还原', win.toggle_max, 'winbtn'),
+        for text, tip, handler, role in (
+            ('—', '最小化到托盘', win.hide_to_tray, 'min'),
+            ('□', '最大化 / 还原', win.toggle_max, 'max'),
             ('×', '关闭到托盘', win.hide_to_tray, 'close')):
             b = QPushButton(text)
-            b.setObjectName(obj)
+            b.setObjectName('winbtn')          # 三个按钮统一走同一套样式
+            b.setProperty('role', role)        # 仅关闭按钮的 hover 变强调色
             b.setToolTip(tip)
             b.clicked.connect(handler)
             lay.addWidget(b)
@@ -1305,6 +1306,7 @@ class NativeWindow(QMainWindow):
         if bool(self.prefs.get('autoUpdate', True)):
             QTimer.singleShot(6000, lambda: self.check_update(True))
         self.set_status('硬件已连接', 'on')
+        QTimer.singleShot(1000, self.maybe_show_welcome)
 
     # ---------------- 基础构建 ----------------
     def make_page(self, title, sub):
@@ -4005,6 +4007,88 @@ class NativeWindow(QMainWindow):
             self.mini_chk.blockSignals(False)
 
     # ---------------- 关于 / 捐赠 / GitHub 自动更新 ----------------
+    def _dialog_qss(self):
+        """弹窗 overlay：主窗口 QSS 不负责 QDialog 底色，这里补深色背景。"""
+        return self.styleSheet() + (
+            '\nQDialog { background: #0d1016; color: #e9ecf4; }\n'
+            'QDialog QLabel { color: #dfe4ee; }\n'
+            'QDialog QLabel#dim { color: #9aa3b5; }\n'
+            'QDialog QCheckBox { color: #c9d0dc; }\n')
+
+    def maybe_show_welcome(self):
+        """首次启动展示作者 / 捐赠说明，之后只在偏好里记录一次。"""
+        if bool(self.prefs.get('welcomeShown')):
+            return
+        # 验收 / 截图脚本用隔离实例，弹框会挡住自动化，直接跳过
+        if (os.environ.get('WB_SKIP_WELCOME') == '1' or
+                os.environ.get('WB_INSTANCE_KEY') or
+                os.environ.get('WB_NATIVE_SMOKE_MS')):
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle('欢迎使用 ' + brandmod.APP_NAME)
+        dlg.setWindowIcon(make_icon())
+        dlg.setStyleSheet(self._dialog_qss())
+        dlg.setFixedSize(520, 430)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(20, 18, 20, 16)
+        v.setSpacing(9)
+
+        title = QLabel('欢迎使用 ' + brandmod.APP_NAME)
+        title.setObjectName('pageTitle')
+        v.addWidget(title)
+        sub = QLabel('v%s  ·  作者 %s  ·  GPL-3.0' %
+                     (up.APP_VERSION, up.APP_AUTHOR))
+        sub.setObjectName('dim')
+        v.addWidget(sub)
+        body = QLabel(
+            '这个控制台是为 X99 本机硬件一行行写出来的：温度、风扇、ARGB、'
+            '外设、状态栏托盘与自动更新，全部走真实硬件，不是模拟数据。\n\n'
+            '从第一版到现在，作者已经消耗了 N 多 TOKEN（还有不少通宵）。'
+            '如果它帮你省了时间，欢迎扫码捐赠，支持作者继续更新。')
+        body.setObjectName('dim')
+        body.setWordWrap(True)
+        body.setStyleSheet('font-size: 12px;')
+        v.addWidget(body)
+
+        pm = QPixmap(getattr(self, '_donate_path', '') or '')
+        if not pm.isNull():
+            pic = QLabel()
+            pic.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            pic.setPixmap(pm.scaled(260, 195, Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation))
+            pic.setToolTip('点击放大收款码')
+            pic.setCursor(Qt.CursorShape.PointingHandCursor)
+            pic.mousePressEvent = lambda _e: self.show_donate()
+            v.addWidget(pic, 0, Qt.AlignmentFlag.AlignHCenter)
+        else:
+            hint = QLabel('（捐赠码资源未找到，可在「设置关于」页查看）')
+            hint.setObjectName('dim')
+            hint.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            v.addWidget(hint)
+
+        cb = QCheckBox('以后不再显示')
+        cb.setChecked(True)
+        v.addWidget(cb)
+
+        row = QHBoxLayout(); row.setSpacing(8)
+        b0 = QPushButton('捐赠码大图'); b0.setObjectName('ghost')
+        b0.clicked.connect(self.show_donate)
+        b1 = QPushButton('项目主页'); b1.setObjectName('ghost')
+        b1.clicked.connect(self.open_homepage)
+        b2 = QPushButton('开始使用'); b2.setObjectName('primary')
+        b2.clicked.connect(dlg.accept)
+        row.addWidget(b0); row.addWidget(b1); row.addStretch(1); row.addWidget(b2)
+        v.addLayout(row)
+
+        def _done(_):
+            if cb.isChecked():
+                self.prefs['welcomeShown'] = True
+                core.save_prefs({'welcomeShown': True})
+
+        dlg.finished.connect(_done)
+        dlg.exec()
+
     def set_auto_update(self, checked):
         self.prefs['autoUpdate'] = bool(checked)
         core.save_prefs({'autoUpdate': bool(checked)})
@@ -4018,7 +4102,7 @@ class NativeWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle('支持 %s · 捐赠' % up.APP_AUTHOR)
         dlg.setWindowIcon(make_icon())
-        dlg.setStyleSheet(self.styleSheet())
+        dlg.setStyleSheet(self._dialog_qss())
         v = QVBoxLayout(dlg)
         v.setContentsMargins(14, 14, 14, 14)
         v.setSpacing(9)

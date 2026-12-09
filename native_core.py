@@ -114,6 +114,7 @@ PREFS_DEFAULT = {
     'accent': '#ff3b30',       # 界面强调色
     'historyRange': 60,        # 历史范围（分钟）
     'autoUpdate': True,        # 启动时静默检查 GitHub Release
+    'welcomeShown': False,     # 首次启动的作者 / 捐赠说明是否已展示
 }
 
 

@@ -19,7 +19,7 @@
 | --- | --- |
 | ![动态特效](docs/screenshots/04-effects.png) | ![设置关于](docs/screenshots/06-about.png) |
 
-更多页面（散热控制、外设中心等）见 [`docs/screenshots/`](docs/screenshots/)。
+首次启动还会看到一次性的[作者与捐赠提示](docs/screenshots/07-welcome.png)。更多页面（散热控制、外设中心等）见 [`docs/screenshots/`](docs/screenshots/)。
 
 ## 功能
 
@@ -38,6 +38,7 @@
 
 其它特性：
 
+- **首次启动提示**：弹出一次作者与捐赠说明（可点收款码大图 / 打开项目主页），确认后不再打扰。
 - **单实例**：Windows 命名互斥体 + `QLocalServer`，重复启动只唤起已有窗口。
 - **状态栏常驻**：托盘双击 / 单击唤起主窗口，菜单可直接切灯效、风扇、电源。
 - **退出记住设置**：`runtime_state.json` 保存灯效、风扇模式、动态特效、页面、分类等，重启后写回硬件。
