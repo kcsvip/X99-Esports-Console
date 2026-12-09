@@ -14,6 +14,8 @@ import threading
 import subprocess
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+import native_update as up
 EXE = os.path.join(ROOT, 'SYSTEM_CONTROL.exe')
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
 TMP = os.path.join(tempfile.gettempdir(), 'rog_onefile_verify')
@@ -72,7 +74,8 @@ def main():
             env=dict(os.environ, WB_EXE=EXE), creationflags=CREATE_NO_WINDOW)
         txt = ps.stdout.decode('utf-8', 'replace').strip()
         print('   ', txt.replace('\n', ' | '), flush=True)
-        check(('X99' in txt or 'SYSTEM CONTROL' in txt) and '1.0.0.0' in txt,
+        check(('X99' in txt or 'SYSTEM CONTROL' in txt) and
+              (up.APP_VERSION + '.0') in txt,
               '产品名 / 版本号写入 PE 资源')
     except Exception as e:
         check(False, '文件版本资源', repr(e))

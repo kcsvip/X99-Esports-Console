@@ -12,7 +12,9 @@ import subprocess
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SETUP = os.path.join(ROOT, 'SYSTEM_CONTROL_Setup_1.0.0.exe')
+sys.path.insert(0, ROOT)
+import native_update as up
+SETUP = os.path.join(ROOT, 'SYSTEM_CONTROL_Setup_%s.exe' % up.APP_VERSION)
 TMP = os.path.join(tempfile.gettempdir(), 'rog_setup_verify')
 INSTALL = os.path.join(TMP, 'installed')
 DATA = os.path.join(TMP, 'data')
@@ -115,12 +117,13 @@ def main():
           '%d 路排针' % len(d.get('zones') or []))
 
     print('=== 4. 卸载 ===', flush=True)
+    time.sleep(1.5)   # 等冒烟进程与子 worker 完全释放 EXE 句柄
     unins = os.path.join(INSTALL, 'unins000.exe')
     r = run([unins, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
             timeout=180)
     check(r.returncode == 0, '卸载程序退出码 0', r.returncode)
     for _ in range(20):
-        if not os.path.isdir(INSTALL):
+        if not os.path.isfile(EXE) and not os.path.isdir(INSTALL):
             break
         time.sleep(0.5)
     left = os.listdir(INSTALL) if os.path.isdir(INSTALL) else []

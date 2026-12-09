@@ -206,7 +206,7 @@ def run_pyinstaller():
 # 3. Inno Setup 脚本 + 编译
 # ---------------------------------------------------------------------------
 ISS = r'''#define MyAppName "X99电竞控制台"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "__VERSION__"
 #define MyAppExeName "SYSTEM CONTROL.exe"
 #define MyAppId "{{7F2C9B41-3E58-4C0A-9D6E-8B1A5F73C204}}"
 
@@ -221,7 +221,7 @@ DefaultGroupName=SYSTEM CONTROL
 DisableProgramGroupPage=yes
 LicenseFile=许可说明.txt
 InfoBeforeFile=安装说明.txt
-OutputBaseFilename=SYSTEM_CONTROL_Setup_1.0.0
+OutputBaseFilename=SYSTEM_CONTROL_Setup___VERSION__
 SetupIconFile=setup.ico
 UninstallDisplayIcon={app}\X99.ico
 UninstallDisplayName=X99电竞控制台
@@ -233,7 +233,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion=__VERSION__.0
 VersionInfoProductName=X99电竞控制台
 VersionInfoDescription=本机硬件控制台 纯 Qt 客户端
 VersionInfoCompany=X99电竞控制台
@@ -280,12 +280,12 @@ def run_inno():
         raise RuntimeError('未找到 ISCC.exe: %s' % ISCC)
     iss = os.path.join(BUILD, 'installer.iss')
     with open(iss, 'w', encoding='utf-8-sig') as f:
-        f.write(ISS)
+        f.write(ISS.replace('__VERSION__', VERSION))
     print('[3/4] Inno Setup 开始编译安装包...')
     r = subprocess.run([ISCC, '/Q', '/O' + OUT, iss], cwd=BUILD, timeout=900)
     if r.returncode != 0:
         raise RuntimeError('Inno Setup 编译失败 rc=%s' % r.returncode)
-    out = os.path.join(OUT, 'SYSTEM_CONTROL_Setup_1.0.0.exe')
+    out = os.path.join(OUT, 'SYSTEM_CONTROL_Setup_%s.exe' % VERSION)
     if not os.path.isfile(out):
         raise RuntimeError('未生成安装包: %s' % out)
     print('[4/4] 安装包完成: %s (%.1f MB)' %

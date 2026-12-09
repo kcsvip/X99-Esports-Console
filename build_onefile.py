@@ -20,6 +20,11 @@ import tempfile
 import subprocess
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+import native_update as up
+_VER = tuple(int(x) for x in up.APP_VERSION.split('.'))
+VS_TUPLE = (_VER + (0, 0, 0, 0))[:4]
+VS_STR = '.'.join(str(x) for x in VS_TUPLE)
 BUILD = os.path.join(ROOT, '_build_onefile')
 DIST = os.path.join(ROOT, 'dist_onefile')
 OUT = os.path.join(ROOT, 'SYSTEM_CONTROL.exe')
@@ -47,8 +52,8 @@ CFG_NAMES = ('hardware.json', 'autofan.json', 'history.json',
 VERSION_TXT = r'''# -*- coding: utf-8 -*-
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
+    filevers=__VS_TUPLE__,
+    prodvers=__VS_TUPLE__,
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -60,13 +65,13 @@ VSVersionInfo(
       StringTable('080404B0', [
         StringStruct('CompanyName', 'X99电竞控制台'),
         StringStruct('FileDescription', 'X99\u7535\u7ade\u63a7\u5236\u53f0 - \u5355\u6587\u4ef6\u7eff\u8272\u7248'),
-        StringStruct('FileVersion', '1.0.0.0'),
+        StringStruct('FileVersion', '__VS_STR__'),
         StringStruct('InternalName', 'X99电竞控制台'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 Kcs. GPL-3.0.'),
         StringStruct('Comments', 'https://github.com/kcsvip/X99-Esports-Console'),
         StringStruct('OriginalFilename', 'SYSTEM_CONTROL.exe'),
         StringStruct('ProductName', 'X99电竞控制台'),
-        StringStruct('ProductVersion', '1.0.0.0')
+        StringStruct('ProductVersion', '__VS_STR__')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
@@ -102,7 +107,8 @@ def main():
 
     vfile = os.path.join(BUILD, 'version.txt')
     with open(vfile, 'w', encoding='utf-8') as f:
-        f.write(VERSION_TXT)
+        f.write(VERSION_TXT.replace('__VS_TUPLE__', repr(VS_TUPLE))
+                           .replace('__VS_STR__', VS_STR))
 
     if not os.path.isfile(PYI):
         raise RuntimeError('未找到 pyinstaller.exe: %s' % PYI)
