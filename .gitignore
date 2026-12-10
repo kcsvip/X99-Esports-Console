@@ -19,6 +19,7 @@
 !native_tray.py
 !native_battery.py
 !native_update.py
+!native_hwinfo.py
 !rgb.py
 !live_rgb.py
 !peripherals.py

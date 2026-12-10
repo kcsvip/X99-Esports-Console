@@ -177,7 +177,8 @@ def run_pyinstaller():
     if os.path.isfile(donate):
         cmd += ['--add-data', donate + ';.']
     for m in ('native_core', 'native_theme', 'native_battery', 'native_tray',
-              'native_brand', 'native_update', 'rgb', 'live_rgb', 'peripherals', 'serial',
+              'native_brand', 'native_update', 'native_hwinfo',
+              'rgb', 'live_rgb', 'peripherals', 'serial',
               'serial.tools.list_ports'):
         cmd += ['--hidden-import', m]
     for m in ('PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',

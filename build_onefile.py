@@ -32,7 +32,8 @@ PYI = os.path.join(os.path.dirname(sys.executable), 'Scripts', 'pyinstaller.exe'
 ICON = os.path.join(ROOT, '_build', 'setup.ico')
 
 HIDDEN = ('native_core', 'native_theme', 'native_battery', 'native_tray',
-          'native_brand', 'native_update', 'rgb', 'live_rgb', 'peripherals',
+          'native_brand', 'native_update', 'native_hwinfo',
+          'rgb', 'live_rgb', 'peripherals',
           'serial', 'serial.tools.list_ports')
 EXCLUDE = ('PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
            'PySide6.QtWebEngineQuick', 'PySide6.QtWebChannel',

@@ -16,6 +16,7 @@ import native_battery as bat
 import native_tray as traymod
 import native_brand as brandmod
 import native_update as up
+import native_hwinfo as hwinfo
 
 try:
     from PySide6.QtCore import (Qt, QUrl, QTimer, QSettings, QThread, Signal,
@@ -399,6 +400,40 @@ class FitScrollArea(QScrollArea):
     def showEvent(self, e):
         super().showEvent(e)
         QTimer.singleShot(0, self._refit)
+
+
+class ElideLabel(QLabel):
+    """按当前宽度做中间省略，text() 仍返回完整值。
+
+    Qt 此版本没有 QLabel.setElideMode；手动 elide 固定宽度在不同卡片 / 窗口
+    尺寸下会溢出被裁。这里随控件宽度重算，完整值保留在 tooltip 与 text()。
+    """
+    def __init__(self, text='', parent=None):
+        super().__init__(parent)
+        self._full = str(text or '')
+        self._shown = ''
+        super().setText('')
+        self.setToolTip(self._full)
+
+    def setText(self, text):
+        self._full = str(text or '')
+        self.setToolTip(self._full)
+        self._shown = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideMiddle, max(20, self.width() - 4))
+        super().setText(self._shown)
+
+    def text(self):
+        return self._full
+
+    def fullText(self):
+        return self._full
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self._full:
+            self._shown = self.fontMetrics().elidedText(
+                self._full, Qt.TextElideMode.ElideMiddle, max(20, self.width() - 4))
+            super().setText(self._shown)
 
 
 class EffectPreview(QWidget):
@@ -1296,6 +1331,14 @@ class NativeWindow(QMainWindow):
         self.timer_led.start(70)
         QTimer.singleShot(300, self.refresh_fast)
         QTimer.singleShot(600, self.refresh_mid)
+        # 硬件档案自动重采集：启动后比对一次 WMI，换件后自动更新档案；
+        # 之后每 5 分钟复查，进入「硬件档案」页时按需复查（30 秒节流）。
+        self._hw_last_check = 0.0
+        self._hw_manual = False
+        QTimer.singleShot(4500, lambda: self.check_hardware(True))
+        self.timer_hw = QTimer(self)
+        self.timer_hw.timeout.connect(lambda: self.check_hardware(True))
+        self.timer_hw.start(5 * 60 * 1000)
         # GitHub 更新检查：延后静默跑一次，不抢启动时的硬件初始化资源
         self._upd_worker = None
         self._upd_dl_worker = None
@@ -1419,6 +1462,8 @@ class NativeWindow(QMainWindow):
 
     def switch_page(self, idx):
         self.stack.setCurrentIndex(idx)
+        if idx == 1 and time.time() - getattr(self, '_hw_last_check', 0) > 45:
+            QTimer.singleShot(250, lambda: self.check_hardware(True))
         try:
             sa = self.stack.widget(idx).scroll_area
             sa._refit()
@@ -1488,6 +1533,81 @@ class NativeWindow(QMainWindow):
 
     def set_status(self, text, state=''):
         self.titlebar.set_status(text, state)
+
+    # ---------------- 硬件档案：换件自动检测 ----------------
+    def check_hardware(self, silent=True, force=False):
+        """后台用 WMI 重新采集硬件；只有真正换件时才写档案并刷新界面。"""
+        now = time.time()
+        if not force and now - getattr(self, '_hw_last_check', 0) < 30:
+            return
+        if self._running.get('hwcheck'):
+            if not silent:
+                self.notify('正在检测硬件，请稍候')
+            return
+        self._hw_last_check = now
+        self._hw_manual = not silent
+        self._running['hwcheck'] = True
+        self.bg(lambda: hwinfo.refresh(timeout=40), self.on_hardware_result)
+
+    def on_hardware_result(self, r):
+        self._running['hwcheck'] = False
+        r = r or {}
+        if not r.get('ok'):
+            core.log('硬件自动检测失败: %s' % r.get('error'))
+            if getattr(self, '_hw_manual', False):
+                self.notify('硬件检测失败：%s' % (r.get('error') or '未知错误'))
+            return
+        if not r.get('changed'):
+            if getattr(self, '_hw_manual', False):
+                self.notify('硬件未变化，档案已是最新')
+            return
+        diff = r.get('diff') or []
+        self._sync_hardware_labels(r.get('data') or {})
+        self._fill_hw_static()
+        msg = '检测到硬件变化，档案已更新：%s' % '；'.join(diff[:2])
+        self.notify(msg)
+        self.set_status('硬件档案已更新', 'on')
+        core.log(msg)
+        if len(diff) > 2 and getattr(self, '_hw_manual', False):
+            self.notify('另有 %d 项变化，详见硬件档案页' % (len(diff) - 2))
+
+    def _sync_hardware_labels(self, info):
+        """换件后同步总览与标题栏文本，不重建整页。"""
+        info = info or core.read_json(core.F_HARDWARE, {}) or {}
+        cpu = info.get('cpu') or {}
+        gpu = info.get('gpu') or {}
+        mem = info.get('memory') or {}
+        osi = info.get('os') or {}
+        host = str(info.get('host') or '')
+        if hasattr(self, 'titlebar'):
+            self.titlebar.host.setText(host)
+        if hasattr(self, 'tag_cpu'):
+            self.tag_cpu.setText('处理器 %s' % (cpu.get('name') or '--'))
+        if hasattr(self, 'tag_gpu'):
+            self.tag_gpu.setText('显卡 %s' % (gpu.get('name') or '--'))
+        if hasattr(self, 'tag_mem'):
+            self.tag_mem.setText('内存 %sGB %s' % (mem.get('totalGB') or '--',
+                                                   mem.get('type') or ''))
+        if hasattr(self, 'hero_meta') and 'host' in self.hero_meta:
+            self.hero_meta['host'].setText(host)
+        if hasattr(self, 'snap'):
+            def set_elided(key, text):
+                b = self.snap.get(key)
+                if b is None:
+                    return
+                text = str(text)
+                b.setText(text)
+                b.setToolTip(text)
+            set_elided('os', '%s %s' % (osi.get('caption') or '--', osi.get('version') or ''))
+            set_elided('cpu', '%s · %s核%s线程' % (cpu.get('name') or '--',
+                                                 cpu.get('cores') or '?',
+                                                 cpu.get('threads') or '?'))
+            set_elided('gpu', '%s · %sGB' % (gpu.get('name') or '--', gpu.get('vramGB') or '?'))
+            set_elided('ram', '%sGB %s @ %sMHz' % (mem.get('totalGB') or '?',
+                                                  mem.get('type') or '',
+                                                  mem.get('speed') or '?'))
+            set_elided('disk', ' / '.join('%s %sGB' % (s.get('name'), s.get('capacityGB'))
+                                         for s in (info.get('storage') or [])))
 
     # ---------------- 运行状态：按钮高亮 / 退出恢复 ----------------
     def sync_all_states(self):
@@ -1652,7 +1772,7 @@ class NativeWindow(QMainWindow):
         h.setContentsMargins(0, 0, 0, 0)
         a = QLabel(name); a.setObjectName('dim')
         a.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        b = QLabel('--'); b.setObjectName('cardTitle')
+        b = ElideLabel('--'); b.setObjectName('cardTitle')
         b.setWordWrap(False)          # 型号再长也只占一行，完整值由 tooltip 保留
         b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         b.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -1794,11 +1914,11 @@ class NativeWindow(QMainWindow):
         lay.addWidget(self.grid([cs, cq, c3], 3))
 
     # ---------------- 页面 1：硬件档案 ----------------
-    def build_page_1(self, lay):
+    def _hw_groups(self):
         hw = core.read_json(core.F_HARDWARE, {}) or {}
         cpu, gpu, mb = hw.get('cpu', {}), hw.get('gpu', {}), hw.get('motherboard', {})
         mem, osi = hw.get('memory', {}), hw.get('os', {})
-        groups = [
+        return hw, [
             ('处理器 · CPU', [('型号', cpu.get('name')), ('厂商', cpu.get('vendor')),
                               ('核心 / 线程', '%s 核 %s 线程' % (cpu.get('cores'), cpu.get('threads'))),
                               ('基准频率', '%s MHz' % cpu.get('baseClock')),
@@ -1821,6 +1941,27 @@ class NativeWindow(QMainWindow):
                            ('音频', hw.get('audio')),
                            ('ARGB 控制器', (hw.get('sensors') or {}).get('argb'))]),
         ]
+
+    @staticmethod
+    def _set_hw_value(label, val):
+        txt = '--' if val in (None, '', 'None') else str(val)
+        label.setText(txt)
+        label.setToolTip(txt if txt != '--' else '')
+
+    @staticmethod
+    def _hw_time_text(ts):
+        if not ts:
+            return '尚未检测'
+        try:
+            return str(ts)[5:16]      # 12-10 20:34，避免长时间戳被卡片截断
+        except Exception:
+            return str(ts)
+
+    def _hw_static_cards(self):
+        """生成静态信息卡片，并登记文本标签以便换件后原地刷新。"""
+        hw, groups = self._hw_groups()
+        self.hw_value_labels = {}
+        self.hw_detect_hint = None
         cards = []
         for title, rows in groups:
             c, v = self.card(title)
@@ -1828,14 +1969,40 @@ class NativeWindow(QMainWindow):
                 if val in (None, '', 'None'):
                     continue
                 w, b = self.hero_line(name)
-                txt = str(val)
-                # 超长型号中间省略，保留名称头尾；完整值仍可悬停查看
-                b.setText(b.fontMetrics().elidedText(
-                    txt, Qt.TextElideMode.ElideMiddle, 190))
-                b.setToolTip(txt)
+                self._set_hw_value(b, val)
+                self.hw_value_labels[(title, name)] = b
                 v.addWidget(w)
+            if title == '系统与外设':
+                row = QHBoxLayout(); row.setSpacing(7)
+                btn = QPushButton('重新检测硬件')
+                btn.setObjectName('ghost')
+                btn.setToolTip('立即用 WMI 重新读取 CPU / 主板 / 内存 / 显卡 / 存储 / 网卡；换件后自动更新')
+                btn.clicked.connect(lambda _=False: self.check_hardware(False, force=True))
+                hint = QLabel('最近检测：%s' % self._hw_time_text(hw.get('lastDetected')))
+                hint.setObjectName('hint')
+                hint.setToolTip('最近一次硬件检测：%s' % (hw.get('lastDetected') or '尚未检测'))
+                row.addWidget(btn); row.addWidget(hint); row.addStretch(1)
+                v.addLayout(row)
+                self.hw_detect_hint = hint
             cards.append(c)
-        lay.addWidget(self.grid(cards, 3))
+        return cards
+
+    def _fill_hw_static(self):
+        """换件后原地更新标签，不重建卡片（避免破坏卡片网格尺寸）。"""
+        hw, groups = self._hw_groups()
+        labels = getattr(self, 'hw_value_labels', {})
+        for title, rows in groups:
+            for name, val in rows:
+                b = labels.get((title, name))
+                if b is not None:
+                    self._set_hw_value(b, val)
+        if getattr(self, 'hw_detect_hint', None) is not None:
+            ts = hw.get('lastDetected')
+            self.hw_detect_hint.setText('最近检测：%s' % self._hw_time_text(ts))
+            self.hw_detect_hint.setToolTip('最近一次硬件检测：%s' % (ts or '尚未检测'))
+
+    def build_page_1(self, lay):
+        lay.addWidget(self.grid(self._hw_static_cards(), 3))
 
         by_key = {k: (n, u, d) for k, n, u, d in HW_FIELDS}
         live_groups = [
