@@ -207,7 +207,7 @@ def signature(data):
 
 
 def describe_changes(old, new):
-    """生成给人看的变更列表，例如「CPU：E5-2673 v3 → E5-2698B v3」。"""
+    """生成给人看的变更列表，例如「CPU：旧型号 → 新型号」。"""
     o, n = old or {}, new or {}
     diffs = []
 
