@@ -3045,6 +3045,14 @@ class NativeWindow(QMainWindow):
                     w.wait(8000)
             except Exception:
                 pass
+        # 同样等待 bg() 启动的通用采集线程（含 WMI 硬件重采集），
+        # 否则进程已退但子线程仍占用 EXE 句柄，会让卸载/覆盖安装失败。
+        for t in list(getattr(self, '_tasks', [])):
+            try:
+                if t.isRunning():
+                    t.wait(15000)
+            except Exception:
+                pass
         try:
             self.settings.setValue(self.GEO_KEY, self.saveGeometry())
         except Exception:
