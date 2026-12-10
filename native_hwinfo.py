@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 import re
+import time
 
 import native_core as core
 
@@ -314,12 +315,20 @@ def refresh(path=None, timeout=30, write=True):
     返回 dict：ok / changed / diff / data / error
     """
     path = path or core.F_HARDWARE
-    try:
-        detected = collect(timeout=timeout)
-    except Exception as e:
-        core.log('硬件重采集失败: %s' % e)
+    detected = None
+    err = None
+    for attempt in range(2):
+        try:
+            detected = collect(timeout=timeout)
+            break
+        except Exception as e:
+            err = e
+            if attempt == 0:
+                time.sleep(1.5)      # 启动高峰偶发 PowerShell 超时，重试一次
+    if detected is None:
+        core.log('硬件重采集失败: %s' % err)
         return {'ok': False, 'changed': False, 'diff': [],
-                'error': str(e), 'data': None}
+                'error': str(err), 'data': None}
     old = core.read_json(path, {}) or {}
     # 先合并再比对：人工标注的容量 / 类型 / 健康度不被 WMI 原始值误报为变更
     merged = merge(old, detected)

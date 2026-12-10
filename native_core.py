@@ -15,6 +15,7 @@ import json
 import time
 import base64
 import subprocess
+import threading
 import ctypes
 from ctypes import wintypes
 
@@ -242,21 +243,29 @@ def worker_env(extra=None):
     return e
 
 
-def ps_run(script, timeout=15):
+# 启动瞬间指标 / 遥测 / 电源 / 硬件重采集可能同时拉起 PowerShell，
+# 并发进程会互相拖慢并触发超时（日志里大量「采集结果为空或格式异常」）。
+# 所有 PowerShell 调用串行化，既能消除竞争，也便于定位真实错误。
+_PS_LOCK = threading.Lock()
+
+
+def ps_run(script, timeout=20):
     """执行 PowerShell 并把脚本中的 JSON 结果解析出来。
 
     用 -EncodedCommand（UTF-16LE base64）传递，彻底避开命令行中文编码问题。
     """
-    enc = base64.b64encode(script.encode('utf-16le')).decode('ascii')
-    proc = subprocess.run(
-        ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-         '-EncodedCommand', enc],
-        capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
-    out = proc.stdout.decode('utf-8', 'replace')
-    a, b = out.find('{'), out.rfind('}')
-    if a < 0 or b <= a:
-        raise RuntimeError('采集结果为空或格式异常')
-    return json.loads(out[a:b + 1])
+    with _PS_LOCK:
+        enc = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+        proc = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+             '-EncodedCommand', enc],
+            capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+        out = proc.stdout.decode('utf-8', 'replace')
+        a, b = out.find('{'), out.rfind('}')
+        if a < 0 or b <= a:
+            raise RuntimeError('采集结果为空或格式异常（rc=%s, stdout=%r）'
+                               % (proc.returncode, out[:120]))
+        return json.loads(out[a:b + 1])
 
 
 # ---------------------------------------------------------------------------

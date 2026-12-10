@@ -1335,7 +1335,7 @@ class NativeWindow(QMainWindow):
         # 之后每 5 分钟复查，进入「硬件档案」页时按需复查（30 秒节流）。
         self._hw_last_check = 0.0
         self._hw_manual = False
-        QTimer.singleShot(4500, lambda: self.check_hardware(True))
+        QTimer.singleShot(8000, lambda: self.check_hardware(True))
         self.timer_hw = QTimer(self)
         self.timer_hw.timeout.connect(lambda: self.check_hardware(True))
         self.timer_hw.start(5 * 60 * 1000)
