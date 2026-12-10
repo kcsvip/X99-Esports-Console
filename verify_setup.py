@@ -120,11 +120,13 @@ def main():
     # 等冒烟进程与子 worker 完全释放 EXE 句柄；WMI 重采集线程收尾稍慢
     time.sleep(4)
     unins = os.path.join(INSTALL, 'unins000.exe')
-    r = run([unins, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
-            timeout=180)
+    unins_log = os.path.join(TMP, 'uninstall.log')
+    r = run([unins, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+             '/LOG=' + unins_log], timeout=180)
     check(r.returncode == 0, '卸载程序退出码 0', r.returncode)
-    for _ in range(20):
-        if not os.path.isfile(EXE) and not os.path.isdir(INSTALL):
+    # 只等主 EXE 被删除（目录可能因卸载程序自身文件短暂残留属正常）
+    for _ in range(24):
+        if not os.path.isfile(EXE):
             break
         time.sleep(0.5)
     left = os.listdir(INSTALL) if os.path.isdir(INSTALL) else []
