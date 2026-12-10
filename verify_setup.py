@@ -117,7 +117,8 @@ def main():
           '%d 路排针' % len(d.get('zones') or []))
 
     print('=== 4. 卸载 ===', flush=True)
-    time.sleep(1.5)   # 等冒烟进程与子 worker 完全释放 EXE 句柄
+    # 等冒烟进程与子 worker 完全释放 EXE 句柄；WMI 重采集线程收尾稍慢
+    time.sleep(4)
     unins = os.path.join(INSTALL, 'unins000.exe')
     r = run([unins, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
             timeout=180)
