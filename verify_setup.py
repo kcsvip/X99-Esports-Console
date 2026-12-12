@@ -102,6 +102,16 @@ def main():
     check('Kcs' in readme, '安装说明标注作者 Kcs')
     check('PawnIO' in readme, '安装说明含 PawnIO 驱动依赖提示')
 
+    print('=== 1.4 开源社区接口（源码级）===', flush=True)
+    check(callable(up.fetch_donors) and callable(up.feedback_url) and
+          up.DONORS_RAW_URL.endswith('docs/DONORS.md'),
+          '捐赠名单拉取与反馈链接接口已就绪', up.DONORS_RAW_URL)
+    check('issues/new' in up.feedback_url({'os': 'Windows'}),
+          '反馈链接指向 GitHub 新建 Issue 页')
+    check(up.parse_donors('<!-- DONORS:START -->\n| 2026-12 | Kcs | 感谢 |'
+                          '\n<!-- DONORS:END -->')[0]['name'] == 'Kcs',
+          '捐赠名单表格解析可用')
+
     before = set(os.listdir(INSTALL))
 
     print('=== 1.5 随包温度监控组件自部署（隔离目录）===', flush=True)

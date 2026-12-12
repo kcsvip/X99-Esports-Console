@@ -1,21 +1,23 @@
 # -*- coding: utf-8 -*-
-"""X99电竞控制台 · GitHub Release 自动检测更新（纯标准库，零 Qt 依赖）。
+"""X99电竞控制台 · GitHub 社区接口（纯标准库，零 Qt 依赖）。
 
-只做四件事：读最新 Release、比较版本、挑选安装包、下载资产。
-网络调用一律由界面层的后台线程发起，绝不阻塞 UI；
-请求只读取公开的 Release 元数据，不上传任何本机硬件 / 配置数据。
+读最新 Release、比较版本、挑选/下载安装包，以及拉取公开捐赠名单、
+构造问题反馈链接与诊断文本。网络调用一律由界面层的后台线程发起，
+绝不阻塞 UI；请求只读取公开内容，不上传任何本机硬件 / 配置数据。
 """
 import json
 import os
 import re
 import ssl
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # ---------------------------------------------------------------------------
 # 单一事实来源：版本号、作者、仓库地址。构建脚本与界面都从这里读。
 # ---------------------------------------------------------------------------
-APP_VERSION = '1.0.7'
+APP_VERSION = '1.0.8'
 APP_AUTHOR = 'Kcs'
 REPO_OWNER = 'kcsvip'
 REPO_NAME = 'X99-Esports-Console'
@@ -24,6 +26,15 @@ RELEASES_URL = REPO_URL + '/releases'
 API_LATEST = ('https://api.github.com/repos/%s/%s/releases/latest'
               % (REPO_OWNER, REPO_NAME))
 DONATE_FILE = 'donate.jpg'
+
+# --- 开源社区：问题反馈 / 捐赠名单 -------------------------------------------
+ISSUES_URL = REPO_URL + '/issues'
+NEW_ISSUE_URL = ISSUES_URL + '/new'
+DONORS_DOC = 'docs/DONORS.md'
+DONORS_URL = '%s/blob/main/%s' % (REPO_URL, DONORS_DOC)
+DONORS_RAW_URL = ('https://raw.githubusercontent.com/%s/%s/main/%s'
+                  % (REPO_OWNER, REPO_NAME, DONORS_DOC))
+DONORS_JOIN_URL = NEW_ISSUE_URL + '?template=donation.md'
 
 _UA = 'X99-Esports-Console/%s (+%s)' % (APP_VERSION, REPO_URL)
 
@@ -169,6 +180,103 @@ def find_resource(filename, roots):
         if os.path.isfile(p):
             return p
     return ''
+
+
+# ---------------------------------------------------------------------------
+# 开源社区：捐赠名单（GitHub 仓库公开维护）与问题反馈
+# ---------------------------------------------------------------------------
+_DONORS_BLOCK = re.compile(
+    r'<!--\s*DONORS:START\s*-->(.*?)<!--\s*DONORS:END\s*-->', re.S | re.I)
+
+
+def parse_donors(text):
+    """解析 DONORS.md 里标记区块的表格行 -> [{date, name, note}]。
+
+    说明文字、表头与分隔行都会被跳过；格式容错，坏行不影响其它行。
+    """
+    m = _DONORS_BLOCK.search(str(text or ''))
+    block = m.group(1) if m else ''
+    out = []
+    for line in block.splitlines():
+        line = line.strip()
+        if not line.startswith('|'):
+            continue
+        cells = [c.strip() for c in line.strip('|').split('|')]
+        if len(cells) < 2:
+            continue
+        # 表头（日期/date）与 | --- | --- | 分隔行
+        if re.match(r'^(日期|date)\b', cells[0], re.I):
+            continue
+        if all(not c or set(c) <= set('-: ') for c in cells):
+            continue
+        name = cells[1]
+        if not name:
+            continue
+        out.append({'date': cells[0], 'name': name,
+                    'note': cells[2] if len(cells) > 2 else ''})
+    return out
+
+
+def fetch_donors(timeout=8):
+    """从 GitHub 拉取公开捐赠名单（只读，后台线程调用）。"""
+    try:
+        with _http(DONORS_RAW_URL, timeout) as r:
+            text = r.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return {'ok': False, 'error': '仓库还没有捐赠名单文件',
+                    'entries': [], 'url': DONORS_URL}
+        if e.code == 403:
+            return {'ok': False, 'error': 'GitHub 访问频率受限，请稍后再试',
+                    'entries': [], 'url': DONORS_URL}
+        return {'ok': False, 'error': 'GitHub 返回 HTTP %s' % e.code,
+                'entries': [], 'url': DONORS_URL}
+    except Exception as e:
+        return {'ok': False, 'error': '无法读取捐赠名单：%s' % e,
+                'entries': [], 'url': DONORS_URL}
+    entries = parse_donors(text)
+    return {'ok': True, 'entries': entries, 'count': len(entries),
+            'fetched': time.strftime('%Y-%m-%d %H:%M'), 'url': DONORS_URL}
+
+
+def diagnostics(env=None):
+    """生成可复制 / 可预填到 Issue 的诊断文本（不含主机名、用户名、路径）。"""
+    e = env or {}
+    lines = [
+        'X99电竞控制台 · 诊断信息',
+        '版本：v%s（%s，GPL-3.0）' % (APP_VERSION, APP_AUTHOR),
+        '系统：%s' % (e.get('os') or 'Windows'),
+        'Python：%s  ·  PySide6：%s' % (e.get('python') or '-',
+                                       e.get('pyside') or '-'),
+        '运行方式：%s' % (e.get('mode') or '-'),
+        '数据源：%s' % (e.get('health') or '-'),
+        'PawnIO：%s' % (e.get('pawnio') or '-'),
+        '生成时间：%s' % time.strftime('%Y-%m-%d %H:%M:%S'),
+    ]
+    log = [str(x).strip() for x in (e.get('log') or []) if str(x).strip()]
+    if log:
+        lines.append('最近日志：')
+        lines.extend('  ' + x[:180] for x in log[-8:])
+    return '\n'.join(lines)
+
+
+def feedback_url(env=None):
+    """构造 GitHub 新建 Issue 链接，预填标题与环境诊断信息。
+
+    只是生成 URL 交给浏览器打开，客户端不发送任何内容；是否提交由用户决定。
+    """
+    body = (
+        '## 问题描述\n（请简述遇到的问题、出现频率）\n\n'
+        '## 复现步骤\n1. \n2. \n\n'
+        '## 预期 / 实际\n- 预期：\n- 实际：\n\n'
+        '## 环境信息\n```\n%s\n```\n\n'
+        '## 其他\n（截图、硬件型号、是否全新安装等；日志请自行脱敏）\n'
+        % diagnostics(env))
+    q = urllib.parse.urlencode({
+        'title': '[问题] X99电竞控制台 v%s 反馈' % APP_VERSION,
+        'body': body,
+    })
+    return NEW_ISSUE_URL + '?' + q
 
 
 if __name__ == '__main__':

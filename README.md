@@ -126,7 +126,7 @@ native_theme.py      全局 QSS 与自绘组件
 native_brand.py      X99 电竞徽标（QPainter 唯一绘制源）
 native_tray.py       状态栏托盘
 native_battery.py    无线设备电量引擎（只读）
-native_update.py     GitHub Release 检查 / 版本比较 / 下载（零 Qt 依赖）
+native_update.py     GitHub Release 检查 / 下载、捐赠名单、反馈链接（零 Qt 依赖）
 native_hwinfo.py     WMI 硬件档案重采集与指纹比对
 native_migrate.py    旧「X99控制台」目录一次性整合（备份配置 / 移回收站 / 改计划任务）
 native_pawnio.py     LHM 驱动依赖检测 / PawnIO 官方包验签与静默安装

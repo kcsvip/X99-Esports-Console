@@ -5,6 +5,7 @@
 硬件数据由 native_core 直接读写本机传感器 / HID / 性能计数器。
 """
 import os
+import re
 import sys
 import time
 import json
@@ -2897,6 +2898,7 @@ class NativeWindow(QMainWindow):
             '单实例：Windows 命名互斥体 + QLocalServer    ·    更新：GitHub Releases'
             % (up.APP_AUTHOR, up.APP_VERSION, up.REPO_URL))
         info.setObjectName('dim'); info.setWordWrap(True)
+        info.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         info.setSizePolicy(QSizePolicy.Policy.Expanding,
                            QSizePolicy.Policy.Preferred)
         about.addWidget(info, 1)
@@ -2925,6 +2927,13 @@ class NativeWindow(QMainWindow):
             self.donate_btn.setText('捐赠收款码\n（资源缺失）')
             self.donate_btn.setEnabled(False)
         dbox.addWidget(self.donate_btn)
+        # 收款码下方原本是空白，正好放社区捐赠名单入口，不增加卡片行数
+        b_donors = QPushButton('捐赠名单')
+        b_donors.setObjectName('ghost')
+        b_donors.setToolTip('从 GitHub 拉取公开捐赠名单（社区通过 Issue / PR 维护）')
+        b_donors.clicked.connect(self.show_donors)
+        self.donors_btn = b_donors
+        dbox.addWidget(b_donors)
         about.addLayout(dbox)
         v.addLayout(about)
 
@@ -2940,7 +2949,13 @@ class NativeWindow(QMainWindow):
         b3.clicked.connect(self.open_log)
         b4 = QPushButton('项目目录'); b4.setObjectName('ghost')
         b4.clicked.connect(self.open_dir)
-        v.addWidget(self.row(b1, b2, b3, b4, stretch=True))
+        b5 = QPushButton('反馈问题'); b5.setObjectName('primary')
+        b5.setToolTip('打开 GitHub 新建 Issue 页，已预填版本与环境诊断信息')
+        b5.clicked.connect(self.feedback_issue)
+        b6 = QPushButton('复制诊断信息'); b6.setObjectName('ghost')
+        b6.setToolTip('把版本、系统、数据源状态与最近日志摘要复制到剪贴板')
+        b6.clicked.connect(self.copy_diagnostics)
+        v.addWidget(self.row(b1, b2, b3, b4, b5, b6, stretch=True))
 
         self.upd_open = QPushButton('打开发布页')
         self.upd_open.setObjectName('primary')
@@ -4457,6 +4472,141 @@ class NativeWindow(QMainWindow):
 
     def open_homepage(self):
         QDesktopServices.openUrl(QUrl(up.REPO_URL))
+
+    # ---------------- 开源社区：问题反馈 / 捐赠名单 ----------------
+    def _scrub(self, text):
+        """诊断文本脱敏：去掉本机用户名目录、UNC 路径与主机名。"""
+        s = str(text or '')
+        # 盘符路径 / UNC 路径：从路径起点一直替换到行尾（日志里路径通常在末尾），
+        # 避免 C:\Users\<用户名>\...\SYSTEM CONTROL 这类带空格目录被拆漏。
+        s = re.sub(r'(?i)[a-z]:[\\/].*$', '<路径>', s)
+        s = re.sub(r'\\\\.*$', '<路径>', s)
+        try:
+            host = (os.environ.get('COMPUTERNAME') or '').strip()
+            if host:
+                s = s.replace(host, '<主机>')
+        except Exception:
+            pass
+        return s
+
+    def _feedback_env(self):
+        """只收集版本 / 系统 / 数据源状态与健康日志，不含主机名、用户名、路径。"""
+        import platform
+        try:
+            import PySide6
+            pv = PySide6.__version__
+        except Exception:
+            pv = '-'
+        try:
+            hw = core.read_hwmon()
+            h = core.hwmon_health(hw, log_change=False)
+            health = ('%s | CPU=%s SuperIO=%s 风扇=%s 控制=%s'
+                      % (h.get('level', '?'), h.get('cpu', 0) or 0,
+                         h.get('superio', '') or '-', h.get('fans', 0) or 0,
+                         h.get('controls', 0) or 0))
+        except Exception:
+            health = '读取失败'
+        try:
+            st = pawnio.status()
+            pio = ('%s · %s' % (st.get('driverType') or '未知',
+                                '已安装' if st.get('installed') else '未安装'))
+        except Exception:
+            pio = '未知'
+        lines = []
+        try:
+            if os.path.isfile(LOG):
+                tail = open(LOG, encoding='utf-8', errors='replace').read().splitlines()[-80:]
+                keys = ('数据源状态', 'PawnIO', '硬件检测', '自动更新', '旧目录整合')
+                lines = [self._scrub(x) for x in tail if any(k in x for k in keys)]
+        except Exception:
+            pass
+        return {'os': 'Windows %s' % platform.release(),
+                'python': sys.version.split()[0], 'pyside': pv,
+                'mode': '安装版' if core.FROZEN else '源码运行',
+                'health': health, 'pawnio': pio, 'log': lines}
+
+    def feedback_issue(self):
+        """打开预填环境信息的 GitHub 新建 Issue 页；是否提交由用户决定。"""
+        QDesktopServices.openUrl(QUrl(up.feedback_url(self._feedback_env())))
+        self.notify('已打开 GitHub 新建 Issue 页（预填环境信息，是否提交由你决定）')
+
+    def copy_diagnostics(self):
+        txt = up.diagnostics(self._feedback_env())
+        QApplication.clipboard().setText(txt)
+        self.notify('诊断信息已复制到剪贴板（已脱敏，可直接粘贴到 Issue）')
+
+    def show_donors(self):
+        """弹窗展示 GitHub 社区维护的捐赠名单，后台拉取不阻塞界面。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle('捐赠名单 · 由开源社区维护')
+        dlg.setWindowIcon(make_icon())
+        dlg.setStyleSheet(self._dialog_qss())
+        dlg.setMinimumSize(500, 430)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(16, 14, 16, 12)
+        v.setSpacing(8)
+        t = QLabel('感谢每一位支持者')
+        t.setObjectName('pageTitle')
+        v.addWidget(t)
+        sub = QLabel('名单维护在仓库 docs/DONORS.md，通过 Issue / PR 上榜，'
+                     '更新后无需升级软件。')
+        sub.setObjectName('dim'); sub.setWordWrap(True)
+        v.addWidget(sub)
+        st = QLabel('正在从 GitHub 读取名单…')
+        st.setObjectName('hint'); st.setWordWrap(True)
+        v.addWidget(st)
+        lst = QListWidget()
+        lst.setAlternatingRowColors(True)
+        lst.setMinimumHeight(180)
+        v.addWidget(lst, 1)
+        self._donors_dlg, self._donors_status, self._donors_list = dlg, st, lst
+
+        def refresh():
+            st.setText('正在从 GitHub 读取名单…')
+            self.bg(up.fetch_donors, self.on_donors_result)
+
+        row = QHBoxLayout(); row.setSpacing(8)
+        br = QPushButton('刷新名单'); br.setObjectName('ghost')
+        br.clicked.connect(refresh)
+        bj = QPushButton('申请上榜'); bj.setObjectName('ghost')
+        bj.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl(up.DONORS_JOIN_URL)))
+        bg_ = QPushButton('在 GitHub 查看'); bg_.setObjectName('ghost')
+        bg_.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(up.DONORS_URL)))
+        bc = QPushButton('关闭'); bc.setObjectName('primary')
+        bc.clicked.connect(dlg.accept)
+        for b in (br, bj, bg_):
+            row.addWidget(b)
+        row.addStretch(1); row.addWidget(bc)
+        v.addLayout(row)
+
+        def _closed(_):
+            self._donors_dlg = None
+        dlg.finished.connect(_closed)
+        refresh()
+        dlg.exec()
+
+    def on_donors_result(self, r):
+        dlg = getattr(self, '_donors_dlg', None)
+        if dlg is None or not dlg.isVisible():
+            return
+        st, lst = self._donors_status, self._donors_list
+        r = r or {}
+        if not r.get('ok'):
+            st.setText('读取失败：%s\n可点「在 GitHub 查看」打开名单文件。'
+                       % r.get('error', '未知错误'))
+            return
+        entries = r.get('entries') or []
+        st.setText('共 %d 位支持者 · 读取于 %s'
+                   % (len(entries), r.get('fetched') or '-'))
+        lst.clear()
+        if not entries:
+            lst.addItem('名单暂空 —— 欢迎成为第一位上榜的支持者')
+            return
+        for e in entries:
+            note = ('  ·  ' + e['note']) if e.get('note') else ''
+            lst.addItem('%s   %s%s' % (e.get('date') or '',
+                                       e.get('name') or '', note))
 
     def open_release_page(self):
         QDesktopServices.openUrl(QUrl(getattr(self, '_upd_html', up.RELEASES_URL)))
