@@ -9,7 +9,7 @@
 
 下图是真机界面（已脱敏：主机名、用户名、本机路径均已替换）：
 
-![X99电竞控制台 · 六页界面总览](docs/screenshots/00-all-pages.png)
+![X99电竞控制台 · 界面总览](docs/screenshots/00-all-pages.png)
 
 | 总览 · 实时监控 | ARGB 灯效 · 33 组预设 |
 | --- | --- |
@@ -19,7 +19,11 @@
 | --- | --- |
 | ![动态特效](docs/screenshots/04-effects.png) | ![设置关于](docs/screenshots/06-about.png) |
 
-首次启动还会看到一次性的[作者与捐赠提示](docs/screenshots/07-welcome.png)。更多页面（散热控制、外设中心等）见 [`docs/screenshots/`](docs/screenshots/)。
+| 硬件档案 · 型号完整显示 | 散热控制 · 智能调速 |
+| --- | --- |
+| ![硬件档案](docs/screenshots/01b-hardware.png) | ![散热控制](docs/screenshots/02-cooling.png) |
+
+首次启动还会看到一次性的[作者与捐赠提示](docs/screenshots/07-welcome.png)。更多页面（外设中心等）见 [`docs/screenshots/`](docs/screenshots/)。
 
 ## 功能
 
