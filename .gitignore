@@ -50,6 +50,10 @@
 !_battery/headsetcontrol.exe
 
 # --- 文档与脱敏配置样例 ---
+# --- GitHub 社区模板（Issue 反馈 / 捐赠上榜） ---
+!.github/
+!.github/**
+
 !docs/
 !docs/**
 !docs/screenshots/

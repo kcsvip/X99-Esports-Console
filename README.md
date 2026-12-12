@@ -109,6 +109,14 @@ python verify_onefile.py     # 单文件版验收
 - 网络请求在后台线程执行，**只读取公开的 Release 元数据，不上传任何本机硬件 / 配置 / 按键数据**；离线时优雅降级为「无法连接 GitHub」。
 - 发版约定：tag 用 `vX.Y.Z`，Release 资产包含 `SYSTEM_CONTROL_Setup_X.Y.Z.exe` 与 `SYSTEM_CONTROL.exe`，客户端会自动优先挑选安装包。修改仓库地址只需改 `native_update.py` 顶部的 `REPO_OWNER` / `REPO_NAME`。
 
+## 反馈问题与捐赠名单
+
+两项都通过开源社区实现，入口在「设置关于」页：
+
+- **一键反馈问题**：打开仓库的新建 Issue 页，并按 [问题反馈模板](.github/ISSUE_TEMPLATE/bug_report.md) 预填标题与环境摘要；「复制诊断信息」可把版本、系统、数据源状态与最近日志摘要放进剪贴板，方便粘贴。客户端**只构造链接与本地文本，不自动上传任何内容**，是否提交由你在浏览器里决定。
+- **捐赠名单**：名单维护在 [`docs/DONORS.md`](docs/DONORS.md)，捐赠后可通过 [上榜表单](.github/ISSUE_TEMPLATE/donation.md) 提 Issue 或直接提 PR，作者核对后合并。客户端从 GitHub 拉取该文件并在弹窗里展示，后台线程执行、离线时降级为提示，名单更新不需要升级软件。
+- 也可在「设置关于」直接打开 [Issues 列表](https://github.com/kcsvip/X99-Esports-Console/issues) 查看已有问题，避免重复反馈。
+
 ## 目录结构
 
 ```
@@ -125,7 +133,8 @@ native_pawnio.py     LHM 驱动依赖检测 / PawnIO 官方包验签与静默安
 rgb.py / live_rgb.py / peripherals.py   三个硬件 worker
 build_*.py           打包脚本   verify_*.py  验收脚本
 assets/donate.jpg    捐赠收款码
-docs/HARDWARE.md     硬件接入说明   docs/screenshots/  脱敏界面截图
+docs/HARDWARE.md     硬件接入说明   docs/DONORS.md   公开捐赠名单（社区维护）
+docs/screenshots/    脱敏界面截图   .github/ISSUE_TEMPLATE/  反馈与上榜模板
 examples/            脱敏配置样例
 ```
 
@@ -134,12 +143,12 @@ examples/            脱敏配置样例
 ## 隐私
 
 - 不采集按键内容，不上传任何数据，不写注册表以外的系统配置。
-- 唯一的网络访问是用户主动或启动时触发的「检查更新 / 下载新版本」，目标是 GitHub。
+- 网络访问只到 GitHub：启动/主动触发的「检查更新 / 下载新版本」，以及打开「捐赠名单 / 反馈问题」时读取公开的 `docs/DONORS.md` 与打开 Issue 页面。均为只读或用户主动跳转，**不上传任何本机硬件 / 配置 / 按键数据**。
 - 仓库内 `examples/` 全是脱敏样例；README 里的界面图是脱敏重生成的截图，真实硬件档案、遥测历史、日志与 EXE 均被 `.gitignore` 排除。
 
 ## 捐赠
 
-软件「设置关于」页内嵌支付宝 / 微信收款码（点击可放大），图片源文件为 `assets/donate.jpg`。感谢支持。
+软件「设置关于」页内嵌支付宝 / 微信收款码（点击可放大），图片源文件为 `assets/donate.jpg`。捐赠名单见 [docs/DONORS.md](docs/DONORS.md) 与页内「捐赠名单」按钮。感谢支持。
 
 ## 许可
 
