@@ -32,7 +32,8 @@ PYI = os.path.join(os.path.dirname(sys.executable), 'Scripts', 'pyinstaller.exe'
 ICON = os.path.join(ROOT, '_build', 'setup.ico')
 
 HIDDEN = ('native_core', 'native_theme', 'native_battery', 'native_tray',
-          'native_brand', 'native_update', 'native_hwinfo',
+          'native_brand', 'native_update', 'native_hwinfo', 'native_pawnio',
+          'native_migrate',
           'rgb', 'live_rgb', 'peripherals',
           'serial', 'serial.tools.list_ports')
 EXCLUDE = ('PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets',
@@ -127,7 +128,8 @@ def main():
            '--version-file', vfile,
            '--add-binary', os.path.join(ROOT, '_vendor',
                                         'hid.cp313-win_amd64.pyd') + ';.',
-           '--add-data', os.path.join(ROOT, '_battery') + ';_battery']
+           '--add-data', os.path.join(ROOT, '_battery') + ';_battery',
+           '--add-data', os.path.join(ROOT, '_vendor', 'hwmon') + ';hwmon']
     for n in CFG_NAMES:
         p = os.path.join(ROOT, n)
         if os.path.isfile(p):
@@ -137,6 +139,13 @@ def main():
         donate = os.path.join(ROOT, 'assets', 'donate.jpg')
     if os.path.isfile(donate):
         cmd += ['--add-data', donate + ';.']
+    # 可选：随单文件版附带官方签名 PawnIO 安装包，缺驱动时无需下载即可静默安装
+    pawnio = os.path.join(ROOT, '_vendor', 'PawnIO_setup.exe')
+    if os.path.isfile(pawnio):
+        cmd += ['--add-binary', pawnio + ';.']
+        license_file = os.path.join(ROOT, '_vendor', 'PAWNIO_COPYING.txt')
+        if os.path.isfile(license_file):
+            cmd += ['--add-data', license_file + ';.']
     for m in HIDDEN:
         cmd += ['--hidden-import', m]
     for m in EXCLUDE:

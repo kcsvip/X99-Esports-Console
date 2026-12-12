@@ -1,0 +1,26 @@
+X99硬件监控 随包组件说明
+=========================
+
+本目录包含温度 / 风扇监控所需的原生程序与依赖，均按上游原样附带，未修改：
+
+1. X99硬件监控.exe — 本项目配套组件，负责写 %LOCALAPPDATA%\X99控制台\data\hwmon.json
+   并响应 hwmon_cmd.json 风扇指令。
+
+2. LibreHardwareMonitorLib.dll — LibreHardwareMonitor
+   上游：https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+   许可：Mozilla Public License 2.0（全文见 LICENSE-LHM-MPL-2.0.txt）
+
+3. HidSharp.dll — HidSharp
+   上游：https://github.com/IntergatedCircuits/HidSharp
+
+4. DiskInfoToolkit.dll — DiskInfoToolkit
+   上游：https://github.com/Git-Eugene/DiskInfoToolkit
+
+5. RAMSPDToolkit-NDD.dll — RAMSPDToolkit
+   上游：https://github.com/Git-Eugene/RAMSPDToolkit
+
+6. System.Memory.dll / System.Runtime.CompilerServices.Unsafe.dll /
+   System.Threading.AccessControl.dll — Microsoft .NET 运行时程序集，按各自许可分发。
+
+首次启动时，X99电竞控制台会在本机缺少这些文件的情况下，把它们复制到
+%LOCALAPPDATA%\X99控制台\hwmon\，再启动监控守护进程。

@@ -20,6 +20,8 @@
 !native_battery.py
 !native_update.py
 !native_hwinfo.py
+!native_pawnio.py
+!native_migrate.py
 !rgb.py
 !live_rgb.py
 !peripherals.py
@@ -37,6 +39,10 @@
 !X99.ico
 !_vendor/
 !_vendor/hid.cp313-win_amd64.pyd
+!_vendor/PawnIO_setup.exe
+!_vendor/PAWNIO_COPYING.txt
+!_vendor/hwmon/
+!_vendor/hwmon/**
 !_battery/
 !_battery/LICENSE.txt
 !_battery/THIRD_PARTY_NOTICES.txt
@@ -48,5 +54,7 @@
 !docs/**
 !docs/screenshots/
 !docs/screenshots/*.png
+# 预览工具生成的临时元数据，不进仓库
+docs/screenshots/*.miora
 !examples/
 !examples/**

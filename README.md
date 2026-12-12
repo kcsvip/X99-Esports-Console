@@ -55,6 +55,15 @@
 
 配置、历史、日志统一写在 `%LOCALAPPDATA%\SYSTEM CONTROL\`，程序目录保持只读；卸载不会删除个人配置。
 
+> **温度/风扇已开箱可用**：安装包与单文件版都内嵌 `X99硬件监控.exe`、LibreHardwareMonitor
+> 及其依赖，首次启动时自动部署到 `%LOCALAPPDATA%\SYSTEM CONTROL\hwmon\`，数据写在同目录的
+> `data\`，配置与数据源全部集中，无需再单独安装「X99控制台」。若检测到旧版遗留目录，
+> 会自动备份配置、把它移入回收站（可恢复），并把开机监控任务改名。
+> 新版 LHM 仍需 [PawnIO 内核驱动](https://github.com/namazso/PawnIO.Setup/releases)，
+> 官方签名安装包已随包，安装向导会在缺少驱动时静默安装。若快照在刷新、GPU 温度正常，
+> 但 CPU/风扇是 `--`，就是典型的驱动缺失「假成功」，可在「设置关于 → 数据源与兼容性」
+> 一键检测安装（退出码 3010 按成功处理）。详见 [硬件接入说明](docs/HARDWARE.md)。
+
 ## 从源码运行
 
 ```bash
@@ -73,13 +82,13 @@ python verify_setup.py       # 安装包内容验收
 python verify_onefile.py     # 单文件版验收
 ```
 
-需要本机安装 [Inno Setup 6](https://jrsoftware.org/isdl.php)（`ISCC.exe`），以及 `_vendor/hid.cp313-win_amd64.pyd`、`_battery/` 里的第三方便携组件。版本号唯一来源是 `native_update.py` 的 `APP_VERSION`，构建脚本与界面都从它读取。
+需要本机安装 [Inno Setup 6](https://jrsoftware.org/isdl.php)（`ISCC.exe`），以及 `_vendor/hid.cp313-win_amd64.pyd`、`_battery/` 里的第三方便携组件。若 `_vendor/` 里放有官方签名的 `PawnIO_setup.exe`（配套 `PAWNIO_COPYING.txt`），安装包与单文件版会自动随附，用于缺少 LHM 内核驱动时静默安装。版本号唯一来源是 `native_update.py` 的 `APP_VERSION`，构建脚本与界面都从它读取。
 
 ## 硬件数据源
 
 | 数据源 | 接口 / 位置 | 用途 |
 | --- | --- | --- |
-| `hwmon.json` / `hwmon_cmd.json` | `%LOCALAPPDATA%\X99控制台\data\` | 温度、转速、风扇占空比（由本机 X99 硬件监控程序写入） |
+| `hwmon.json` / `hwmon_cmd.json` | `%LOCALAPPDATA%\SYSTEM CONTROL\data\` | 温度、转速、风扇占空比（由随包的 X99 硬件监控程序写入；LHM 0.9.5+ 需 PawnIO 驱动） |
 | JIGUANG ARGB V2 | USB HID `1A86:E30B` | 固件灯效模式、颜色、速度、亮度 |
 | Direct Mode | CDC 串口（默认 COM5） | 逐灯珠逐帧软件灯效 |
 | 键鼠 | Windows Raw Input | 按键 / 移动距离统计 |
@@ -106,6 +115,9 @@ native_brand.py      X99 电竞徽标（QPainter 唯一绘制源）
 native_tray.py       状态栏托盘
 native_battery.py    无线设备电量引擎（只读）
 native_update.py     GitHub Release 检查 / 版本比较 / 下载（零 Qt 依赖）
+native_hwinfo.py     WMI 硬件档案重采集与指纹比对
+native_migrate.py    旧「X99控制台」目录一次性整合（备份配置 / 移回收站 / 改计划任务）
+native_pawnio.py     LHM 驱动依赖检测 / PawnIO 官方包验签与静默安装
 rgb.py / live_rgb.py / peripherals.py   三个硬件 worker
 build_*.py           打包脚本   verify_*.py  验收脚本
 assets/donate.jpg    捐赠收款码

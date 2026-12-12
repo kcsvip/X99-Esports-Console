@@ -19,6 +19,28 @@
 - SHA-256：`e371da043710ddb8fc70af77f2ccad1cd03f8c6f49ba423e08764ad7a94a3c40`
 - 对应源码：<https://github.com/Sapd/HeadsetControl/releases/tag/4.3.0>
 
+## X99 硬件监控随包组件
+
+- 随附：`_vendor/hwmon/`（`X99硬件监控.exe`、`LibreHardwareMonitorLib.dll`、`HidSharp.dll`、
+  `DiskInfoToolkit.dll`、`RAMSPDToolkit-NDD.dll` 及三个 .NET 运行时程序集）
+- LibreHardwareMonitor：<https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>，
+  许可 MPL-2.0（全文见 `_vendor/hwmon/LICENSE-LHM-MPL-2.0.txt`）
+- HidSharp：<https://github.com/IntergatedCircuits/HidSharp>
+- DiskInfoToolkit：<https://github.com/Git-Eugene/DiskInfoToolkit>
+- RAMSPDToolkit：<https://github.com/Git-Eugene/RAMSPDToolkit>
+- 完整说明见 `_vendor/hwmon/NOTICE.txt`；首次启动仅在缺少文件时才部署，不覆盖已有组件。
+
+## PawnIO 2.2.0
+
+- 上游：<https://github.com/namazso/PawnIO>
+- 安装包：<https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0>
+- 作者：namazso（签名 `CN=namazso.eu, E=admin@namazso.eu`）
+- 许可：GPL-2.0（全文见 `_vendor/PAWNIO_COPYING.txt`）
+- 随附：`_vendor/PawnIO_setup.exe`，官方签名版原样附带，SHA-256：
+  `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032`
+- 用途：仅在本机 X99 硬件监控使用 LibreHardwareMonitor 0.9.5+ 且驱动缺失时，
+  经用户勾选后提权静默安装；控制台不在后台自行安装驱动。
+
 ## PySide6 / Qt for Python
 
 - 上游：<https://doc.qt.io/qtforpython/>

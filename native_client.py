@@ -17,6 +17,8 @@ import native_tray as traymod
 import native_brand as brandmod
 import native_update as up
 import native_hwinfo as hwinfo
+import native_pawnio as pawnio
+import native_migrate as migrate
 
 try:
     from PySide6.QtCore import (Qt, QUrl, QTimer, QSettings, QThread, Signal,
@@ -1204,6 +1206,7 @@ class NativeWindow(QMainWindow):
         self._power_name = '读取中…'
         self._ensured = False          # 首次刷新时只做一次数据源自举
         self._hwmon_starting = False
+        self._hw_health_level = None   # 数据源状态（ok / degraded / off），变化时才写日志与提示
         self.autofan = core.AutoFan()
         self.daemons = core.Daemons()
         self.history = core.History()
@@ -1311,6 +1314,15 @@ class NativeWindow(QMainWindow):
         if self.settings.value('mini_visible', False, type=bool):
             self.set_mini_visible(True)
         core.log('主窗口构建完成，页面数=%d' % self.stack.count())
+        # 一次性整合旧「X99控制台」目录：安装版且存在遗留、尚未完成时后台执行。
+        # 停旧守护程序→备份配置→部署新数据源→改计划任务→旧目录进回收站。
+        self._migrate_worker = None
+        # WB_SKIP_MIGRATE=1 供离线验收隔离环境使用：验收用隔离 DATA_ROOT，
+        # 但旧目录在真实 LOCALAPPDATA，不应被隔离进程误迁移。
+        skip_migrate = os.environ.get('WB_SKIP_MIGRATE', '') == '1'
+        if (core.FROZEN and not skip_migrate and
+                migrate.status()['legacyExists'] and not migrate.is_done()):
+            QTimer.singleShot(1200, self.run_legacy_migration)
         QTimer.singleShot(1800, self.restore_runtime)
 
         self.timer_fast = QTimer(self)
@@ -1533,6 +1545,30 @@ class NativeWindow(QMainWindow):
 
     def set_status(self, text, state=''):
         self.titlebar.set_status(text, state)
+
+    # ---------------- 旧目录一次性整合 ----------------
+    def run_legacy_migration(self):
+        """把历史「X99控制台」目录整合进 SYSTEM CONTROL（仅一次，后台执行）。"""
+        def _run():
+            return migrate.run()
+
+        def _done(r):
+            self._migrate_worker = None
+            if r.get('skipped'):
+                return
+            if r.get('ok'):
+                core.log('旧目录整合完成: %s' % r.get('steps'))
+                self.notify('已把旧版「X99控制台」的数据源整合到 SYSTEM CONTROL，'
+                            '温度监控与计划任务已切换；旧目录已移入回收站（可恢复）。')
+                self.refresh_fast()
+            else:
+                core.log('旧目录整合未完成: %s' % r.get('error'))
+                self.notify('旧版数据源整合未完成：%s。可在「设置关于」重试。'
+                            % (r.get('error') or '未知原因'))
+
+        self._migrate_worker = TaskRunner(_run)
+        self._migrate_worker.done.connect(_done)
+        self._migrate_worker.start()
 
     # ---------------- 硬件档案：换件自动检测 ----------------
     def check_hardware(self, silent=True, force=False):
@@ -1766,8 +1802,19 @@ class NativeWindow(QMainWindow):
         self.bg(_run, _done)
 
     # ---------------- 页面 0：总览 ----------------
-    def hero_line(self, name):
+    def hero_line(self, name, wrap=False):
+        """字段行。wrap=True 时字段名在上、值在下自动换行并完整显示（用于长型号）。"""
         w = QWidget()
+        if wrap:
+            v = QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(1)
+            a = QLabel(name); a.setObjectName('dim')
+            b = QLabel('--'); b.setObjectName('cardTitle')
+            b.setWordWrap(True)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            v.addWidget(a); v.addWidget(b)
+            return w, b
         h = QHBoxLayout(w)
         h.setContentsMargins(0, 0, 0, 0)
         a = QLabel(name); a.setObjectName('dim')
@@ -1968,7 +2015,10 @@ class NativeWindow(QMainWindow):
             for name, val in rows:
                 if val in (None, '', 'None'):
                     continue
-                w, b = self.hero_line(name)
+                # 型号 / 操作系统 / 音频等长文本改为上下两行完整换行显示，
+                # 不再用 ElideLabel 中间省略（窄卡片里会把型号砍成半截）。
+                wrap = name in ('型号', '操作系统', '音频', 'ARGB 控制器')
+                w, b = self.hero_line(name, wrap=wrap)
                 self._set_hw_value(b, val)
                 self.hw_value_labels[(title, name)] = b
                 v.addWidget(w)
@@ -2906,6 +2956,7 @@ class NativeWindow(QMainWindow):
         c2, v2 = self.card('数据源与兼容性')
         note = QLabel(
             'hwmon.json / hwmon_cmd.json —— X99 硬件监控（温度、转速、风扇占空比）\n'
+            '数据源已统一在 %s\\data\\ 与 %s\\hwmon\\，不再单开旧目录。\n'
             'rgb.py —— JIGUANG ARGB V2 HID 1A86:E30B\n'
             'live_rgb.py —— CDC 串口逐灯珠 Direct Mode\n'
             'peripherals.py —— Raw Input 键鼠统计守护\n'
@@ -2913,7 +2964,8 @@ class NativeWindow(QMainWindow):
             'native_tray.py —— 系统状态栏：托盘实时图标 / 悬停明细 / 集成快捷菜单\n'
             'autofan.json / history.json / scenes.json —— 与旧版 Web 控制台共用配置格式\n\n'
             '旧的浏览器版（启动控制台.bat）与 Qt 外壳版（qt_client.py）文件均保留，'
-            '但本客户端不依赖它们，也不会启动 8787 端口。')
+            '但本客户端不依赖它们，也不会启动 8787 端口。'
+            % (core.DATA_ROOT, core.DATA_ROOT))
         note.setObjectName('dim'); note.setWordWrap(True)
         v2.addWidget(note)
         if core.FROZEN:
@@ -2925,6 +2977,23 @@ class NativeWindow(QMainWindow):
         path = QLabel(launch)
         path.setObjectName('hint'); path.setWordWrap(True)
         v2.addWidget(path)
+
+        self.pawnio_status = QLabel('正在检测 PawnIO 驱动依赖…')
+        self.pawnio_status.setObjectName('hint'); self.pawnio_status.setWordWrap(True)
+        v2.addWidget(self.pawnio_status)
+        b_pawnio = QPushButton('检测 / 安装 PawnIO 驱动')
+        b_pawnio.setObjectName('ghost')
+        b_pawnio.clicked.connect(self.do_pawnio_fix)
+        self.pawnio_fix = b_pawnio
+        v2.addWidget(self.row(b_pawnio, stretch=True))
+        self.refresh_pawnio_status()
+        # 仅当旧目录仍存在时提供手动整合入口（失败可重试）
+        if core.FROZEN and migrate.status()['legacyExists']:
+            b_mig = QPushButton('整合旧「X99控制台」目录到 SYSTEM CONTROL（可恢复）')
+            b_mig.setObjectName('ghost')
+            b_mig.clicked.connect(self.run_legacy_migration)
+            self.migrate_btn = b_mig
+            v2.addWidget(self.row(b_mig, stretch=True))
         lay.addWidget(c2)
 
         c3, v3 = self.card('运行日志')
@@ -3047,6 +3116,14 @@ class NativeWindow(QMainWindow):
                 pass
         # 同样等待 bg() 启动的通用采集线程（含 WMI 硬件重采集），
         # 否则进程已退但子线程仍占用 EXE 句柄，会让卸载/覆盖安装失败。
+        for attr in ('_migrate_worker',):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    if w.isRunning():
+                        w.wait(60000)   # 迁移含回收站操作，给足时间完成
+                except Exception:
+                    pass
         for t in list(getattr(self, '_tasks', [])):
             try:
                 if t.isRunning():
@@ -3152,9 +3229,13 @@ class NativeWindow(QMainWindow):
                 frame.style().polish(frame)
 
         fresh = hw.get('fresh')
-        self.set_status('硬件实时数据 · %ss 前' % hw.get('ageSec', '?') if fresh
-                        else '数据源未运行 · 快照 %ss 前' % hw.get('ageSec', '?'),
-                        'on' if fresh else 'off')
+        health = core.hwmon_health(hw)
+        degraded = health['level'] == 'degraded'
+        self.set_status(
+            ('监控假成功 · 未读到 CPU/风扇' if degraded else
+             ('硬件实时数据 · %ss 前' % hw.get('ageSec', '?') if fresh
+              else '数据源未运行 · 快照 %ss 前' % hw.get('ageSec', '?'))),
+            'on' if fresh and not degraded else 'off')
         # 总览 hero 与散热页传感器
         host = str((core.read_json(core.F_HARDWARE, {}) or {}).get('host') or '')
         self.hero_meta['host'].setText(host)
@@ -3167,20 +3248,33 @@ class NativeWindow(QMainWindow):
             self.fan_sensors[key].setText(fmt(val, 0, unit))
         self.fan_superio.setText('Super I/O：%s' % (hw.get('superio') or '未知'))
         self.fan_time.setText('采样：%ss 前' % hw.get('ageSec', '?'))
+        if degraded:
+            hint = ('⚠ 监控进程在运行、快照也在刷新，但没有枚举到任何 CPU / Super I/O。'
+                    'GPU 温度走 IGCL，不能证明内核驱动正常——这是「假成功」。'
+                    '请到「设置关于 → 数据源与兼容性」检测并安装 PawnIO 驱动后重启监控。')
+        elif fresh:
+            hint = ''
+        else:
+            hint = ('⚠ X99 硬件监控当前未运行，温度/转速为最后一次快照；'
+                    '风扇与灯效写入也可能无响应。点下方按钮启动后约 10 秒恢复实时。')
         self.ov_status.setText(
             '数据新鲜度：%s（%s 秒前）  ·  监控芯片：%s  ·  电源计划：%s  ·  '
-            '架构：纯 Qt Widgets / 无 Web / 无 Node\n%s'
+            '枚举 CPU/风扇：%s/%s  ·  架构：纯 Qt Widgets / 无 Web / 无 Node\n%s'
             % ('正常' if fresh else '过期', hw.get('ageSec', '?'),
                hw.get('superio', '未知'), self._power_name,
-               '' if fresh else
-               '⚠ X99 硬件监控当前未运行，温度/转速为最后一次快照；'
-               '风扇与灯效写入也可能无响应。点下方按钮启动后约 10 秒恢复实时。'))
+               health['counts']['cpu'], health['counts']['fans'], hint))
+        if getattr(self, '_hw_health_level', None) != health['level']:
+            self._hw_health_level = health['level']
+            if degraded and not self._hwmon_starting:
+                self.hwmon_msg.setText(hint)
         if not self._hwmon_starting:
-            if fresh:
+            if fresh and not degraded:
                 self.hwmon_btn.setText('硬件监控运行中 · 数据实时')
                 self.hwmon_btn.setEnabled(False)
             else:
-                self.hwmon_btn.setText('启动硬件监控（恢复实时温度与风扇控制）')
+                self.hwmon_btn.setText(
+                    '重新启动硬件监控（当前未读到 CPU/风扇）' if degraded else
+                    '启动硬件监控（恢复实时温度与风扇控制）')
                 self.hwmon_btn.setEnabled(True)
         ctrls = hw.get('controls') or []
         self.fan_ctls.setText('  ·  '.join('%s：%s%%' % (c.get('n'), c.get('v'))
@@ -4069,16 +4163,79 @@ class NativeWindow(QMainWindow):
                 return r
             time.sleep(4)
             hw = core.read_hwmon()
-            return {'ok': True, 'fresh': hw.get('fresh'), 'ageSec': hw.get('ageSec')}
+            health = core.hwmon_health(hw, log_change=False)
+            r.update({'fresh': hw.get('fresh'), 'ageSec': hw.get('ageSec'),
+                      'health': health})
+            return r
 
         def _done(r):
             self._hwmon_starting = False
+            health = r.get('health') or {}
             if not r.get('ok'):
                 self.hwmon_msg.setText('启动失败：%s' % r.get('error'))
+            elif health.get('level') == 'degraded':
+                self.hwmon_msg.setText(
+                    '监控进程已启动，但未枚举到 CPU/Super I/O（%s）。'
+                    '多为 PawnIO 驱动缺失，请到「设置关于 → 数据源与兼容性」一键检测修复。'
+                    % health.get('reason', ''))
+                core.log('启动后校验失败（假成功）: %s' % health.get('reason'))
             elif r.get('fresh'):
                 self.hwmon_msg.setText('硬件监控已启动，数据已恢复实时。')
             else:
                 self.hwmon_msg.setText('硬件监控已启动，正在等待首轮采集（约 10 秒）…')
+
+        self.bg(_run, _done)
+
+    # ---------------- PawnIO 内核驱动（LHM 0.9.5+ 依赖） ----------------
+    def refresh_pawnio_status(self):
+        try:
+            st = pawnio.status()
+            label = ('驱动类型：%s  ·  PawnIO：%s  ·  LHM：%s\n%s'
+                     % (st['driverType'], '已安装' if st['installed'] else '未安装',
+                        st['lhmPath'] or '未找到', st['message']))
+        except Exception as e:
+            label = 'PawnIO 状态检测失败：%r' % e
+        self.pawnio_status.setText(label)
+
+    def do_pawnio_fix(self):
+        st = pawnio.status()
+        if st.get('ready'):
+            self.refresh_pawnio_status()
+            msgbox('当前无需处理：\n' + st['message'])
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle('安装 PawnIO 驱动')
+        box.setText(st['message'] +
+                    '\n\n是否从官方 GitHub 下载安装包，并在随后弹出的 UAC 提示中'
+                    '以管理员身份静默安装？（2.2.0 官方签名版，返回码 3010 按成功处理）')
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.Yes)
+        if box.exec() != QMessageBox.Yes:
+            self.pawnio_status.setText(
+                '已取消。也可自行从 pawnio.eu 下载 PawnIO_setup.exe，'
+                '放到程序目录后点此按钮重试。')
+            return
+
+        self.pawnio_fix.setEnabled(False)
+        self.pawnio_status.setText('正在下载官方安装包并静默安装（请留意 UAC 授权提示）…')
+
+        def _run():
+            return pawnio.repair(allow_download=True)
+
+        def _done(r):
+            self.pawnio_fix.setEnabled(True)
+            if r.get('ok'):
+                text = ('PawnIO 安装完成。' +
+                        ('系统提示需要重启，重启后再启动硬件监控即可。'
+                         if r.get('reboot') else
+                         '点「总览 → 启动硬件监控」重新枚举 CPU / 风扇。'))
+                self.hwmon_msg.setText(text)
+                msgbox(text)
+            else:
+                self.pawnio_status.setText('PawnIO 安装失败：%s' % r.get('error'))
+                msgbox('PawnIO 安装失败：%s\n\n可手动下载：https://pawnio.eu/'
+                       % r.get('error'))
+            self.refresh_pawnio_status()
 
         self.bg(_run, _done)
 

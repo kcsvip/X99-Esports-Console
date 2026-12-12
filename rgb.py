@@ -16,9 +16,7 @@ AREA_NAMES = {
 }
 
 if not getattr(sys, 'frozen', False):
-    internal = os.path.join(os.environ.get("LOCALAPPDATA", ""), "X99控制台", "_internal")
-    if os.path.isdir(internal) and internal not in sys.path:
-        sys.path.insert(0, internal)
+    # 源码调试时优先用随源码的 _vendor；不再依赖旧「X99控制台」目录。
     vendor = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_vendor')
     if os.path.isdir(vendor) and vendor not in sys.path:
         sys.path.insert(0, vendor)

@@ -11,6 +11,7 @@
 """
 import os
 import sys
+import re
 import json
 import time
 import base64
@@ -68,14 +69,23 @@ def _migrate_legacy():
 _migrate_legacy()
 
 LOCALAPP = os.environ.get('LOCALAPPDATA', '')
-X99_DATA = os.path.join(LOCALAPP, 'X99控制台', 'data')
+# 数据源统一收拢到本控制台的可写数据根，不再单开「X99控制台」目录。
+# 守护程序把 data 写在「exe 所在目录的父目录\data」，因此 hwmon 部署在
+# DATA_ROOT\hwmon\ 时，data 自然落到 DATA_ROOT\data\，两边路径一致。
+HW_DATA = os.path.join(DATA_ROOT, 'data')
+X99_DATA = HW_DATA  # 兼容别名：历史代码/验证脚本仍引用该名字
+
+# 旧版遗留目录（历史「X99控制台」软件），仅用于升级时识别与清理，运行时不读写。
+LEGACY_ROOT = os.path.join(LOCALAPP, 'X99控制台')
+LEGACY_DATA = os.path.join(LEGACY_ROOT, 'data')
+LEGACY_HWMON = os.path.join(LEGACY_ROOT, 'hwmon')
 
 # ROOT 保持为「可写数据根」的兼容别名：现有所有配置读写代码无需改动
 ROOT = DATA_ROOT
 
-F_HW = os.path.join(X99_DATA, 'hwmon.json')
-F_CMD = os.path.join(X99_DATA, 'hwmon_cmd.json')
-F_RES = os.path.join(X99_DATA, 'hwmon_result.json')
+F_HW = os.path.join(HW_DATA, 'hwmon.json')
+F_CMD = os.path.join(HW_DATA, 'hwmon_cmd.json')
+F_RES = os.path.join(HW_DATA, 'hwmon_result.json')
 
 F_HARDWARE = os.path.join(ROOT, 'hardware.json')
 F_AUTOFAN = os.path.join(ROOT, 'autofan.json')
@@ -271,8 +281,37 @@ def ps_run(script, timeout=20):
 # ---------------------------------------------------------------------------
 # 硬件监控（温度 / 转速 / 占空比）
 # ---------------------------------------------------------------------------
-HWMON_DAEMON = os.path.join(LOCALAPP, 'X99控制台', 'hwmon', 'X99硬件监控.exe')
-HWMON_MAIN = os.path.join(LOCALAPP, 'X99控制台', 'X99控制台.exe')
+HWMON_DAEMON = os.path.join(DATA_ROOT, 'hwmon', 'X99硬件监控.exe')
+HWMON_MAIN = os.path.join(DATA_ROOT, 'hwmon', 'X99控制台.exe')
+# 随包资源：安装包 / 单文件版内嵌的监控守护程序与依赖（只读）
+HWMON_BUNDLED = os.path.join(RES_ROOT, 'hwmon')
+
+
+def ensure_hwmon_deployed():
+    """本机缺监控守护程序时，把随包组件部署到 DATA_ROOT\\hwmon 的标准目录。
+
+    安装包 / 单文件版都内嵌 `_vendor/hwmon`；守护程序会在其父目录（DATA_ROOT）
+    下建 data 子目录写 hwmon.json，因此数据源与配置全部统一在 SYSTEM CONTROL 目录。
+    """
+    if os.path.isfile(HWMON_DAEMON):
+        return {'ok': True, 'deployed': False, 'path': HWMON_DAEMON}
+    src = os.path.join(HWMON_BUNDLED, 'X99硬件监控.exe')
+    if not os.path.isfile(src):
+        return {'ok': False, 'deployed': False,
+                'error': '随包资源未包含 X99硬件监控.exe', 'path': None}
+    try:
+        import shutil as _sh
+        dest_dir = os.path.dirname(HWMON_DAEMON)
+        os.makedirs(dest_dir, exist_ok=True)
+        os.makedirs(HW_DATA, exist_ok=True)
+        for name in os.listdir(HWMON_BUNDLED):
+            s, d = os.path.join(HWMON_BUNDLED, name), os.path.join(dest_dir, name)
+            if os.path.isfile(s) and not os.path.exists(d):
+                _sh.copy2(s, d)
+        log('已从随包资源部署 X99 硬件监控: %s' % dest_dir)
+        return {'ok': True, 'deployed': True, 'path': HWMON_DAEMON}
+    except Exception as e:
+        return {'ok': False, 'deployed': False, 'error': str(e), 'path': None}
 
 
 def read_hwmon():
@@ -281,6 +320,54 @@ def read_hwmon():
     d['ageSec'] = max(0, int(time.time() - float(ts)))
     d['fresh'] = d['ageSec'] <= 15
     return d
+
+
+def hwmon_health(hw=None, log_change=True):
+    """校验 hwmon 快照是否真的枚举到了硬件，避免「进程活着但读不到传感器」。
+
+    PawnIO 驱动缺失时，LibreHardwareMonitor 0.9.5+ 的 c.Open() 会静默降级：
+    日志写「采集已启动」、GPU 走 IGCL 仍能读到温度，但 CPU/Super IO 全空。
+    只看 fresh（快照时间新鲜）会把这种假成功判成正常，因此必须校验枚举结果。
+    """
+    hw = hw if hw is not None else read_hwmon()
+    fresh = bool(hw.get('fresh'))
+    cpu_vals = [hw.get(k) for k in ('cpu_package', 'cpu_max', 'cpu_avg', 'cpu_mhz')]
+    cpu_n = sum(1 for v in cpu_vals if isinstance(v, (int, float)) and v > 0)
+    sio = str(hw.get('superio') or '').strip()
+    fans = [str(f.get('n') or '') for f in (hw.get('fans') or []) if isinstance(f, dict)]
+    ctrls = [str(c.get('n') or '') for c in (hw.get('controls') or []) if isinstance(c, dict)]
+    gpu = hw.get('gpu') or {}
+    gpu_name = str(gpu.get('name') or '')
+    gpu_temp = gpu.get('temp')
+
+    if not fresh:
+        level = 'off'
+        reason = '快照已过期，硬件监控未刷新'
+    elif cpu_n == 0 and not sio:
+        level = 'degraded'
+        reason = '监控进程在跑，但没有枚举到 CPU / Super I/O（常见于 PawnIO 驱动缺失）'
+    else:
+        level = 'ok'
+        reason = '已枚举到 CPU / Super I/O，传感器数据可信'
+
+    health = {
+        'level': level, 'reason': reason, 'fresh': fresh,
+        'counts': {'cpu': cpu_n, 'superio': 1 if sio else 0,
+                   'fans': len(fans), 'controls': len(ctrls),
+                   'gpu': 1 if (gpu_name or isinstance(gpu_temp, (int, float))) else 0},
+        'names': {'superio': sio, 'fans': fans, 'controls': ctrls, 'gpu': gpu_name},
+        'gpuTemp': gpu_temp,
+    }
+    # 只记录状态变化，避免每 2 秒刷屏
+    if log_change and _HWMON_STATE.get('level') != level:
+        _HWMON_STATE['level'] = level
+        log('数据源状态: %s | %s | 枚举 CPU=%s SuperIO=%s(%s) 风扇=%s[%s] 控制=%s GPU=%s(%s°C)'
+            % (level, reason, cpu_n, 1 if sio else 0, sio or '-', len(fans),
+               ','.join(fans) or '-', len(ctrls), gpu_name or '-', gpu_temp))
+    return health
+
+
+_HWMON_STATE = {'level': None}
 
 
 def hwmon_daemon_path():
@@ -295,16 +382,17 @@ def start_hwmon_daemon():
 
     它是本机已有的开机自启软件，不属于 Web/Node 依赖；只在用户点击时启动。
     """
+    dep = ensure_hwmon_deployed()
     p = hwmon_daemon_path()
     if not p:
-        return {'ok': False, 'error': '未找到 X99 硬件监控程序'}
+        return {'ok': False, 'error': dep.get('error') or '未找到 X99 硬件监控程序'}
     try:
         subprocess.Popen(
             [p], cwd=os.path.dirname(p),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL)
         log('已启动硬件监控守护: %s' % p)
-        return {'ok': True, 'path': p}
+        return {'ok': True, 'path': p, 'deployed': bool(dep.get('deployed'))}
     except Exception as e:
         return {'ok': False, 'error': str(e)}
 
@@ -959,25 +1047,142 @@ class Scenes:
 # ---------------------------------------------------------------------------
 # 电源计划 / 开机自启
 # ---------------------------------------------------------------------------
+# 电源方案：名称 -> Windows 内置固定 GUID。这些 GUID 在所有 Windows 机器上一致，
+# 绝不随硬件快照变化，作为换电脑后 GUID 失效时的兜底。
+# 「卓越性能」比较特殊：它是隐藏方案，默认 GUID e9a42b02... 只是模板，需用
+# powercfg -duplicatescheme 在本机生成实际方案（GUID 随机），故单独处理。
+POWER_BUILTIN_GUID = {
+    '节能': 'a1841308-3541-4fab-bc81-f71556f20b4a',
+    '平衡': '381b4222-f694-41f0-9685-ff5bb260df2e',
+    '高性能': '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c',
+}
+ULTIMATE_TEMPLATE_GUID = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+_PWR_CACHE = {'ts': 0.0, 'schemes': None}
+
+
+def _decode_powercfg(raw):
+    """powercfg 中文输出是 GBK/OEM，GUID 是 ASCII，先 utf-8 再兜底 gbk。"""
+    out = (raw or b'').decode('utf-8', 'replace')
+    if '\ufffd' in out:
+        out = (raw or b'').decode('gbk', 'replace')
+    return out
+
+
+def _query_power_schemes():
+    """实时解析本机 powercfg /l，返回 [{name, guid, builtin}]，失败返回 None。"""
+    try:
+        p = subprocess.run(['powercfg', '/l'], capture_output=True,
+                           timeout=10, creationflags=CREATE_NO_WINDOW)
+        out = _decode_powercfg(p.stdout)
+        schemes = []
+        for line in out.splitlines():
+            m = re.search(r'GUID:\s*([0-9a-fA-F\-]{36})\s*\(([^)]*)\)', line)
+            if not m:
+                continue
+            guid = m.group(1).strip().lower()
+            name = m.group(2).strip()
+            builtin = next((k for k, v in POWER_BUILTIN_GUID.items()
+                            if v.lower() == guid), None)
+            if guid == ULTIMATE_TEMPLATE_GUID:
+                builtin = '卓越性能'
+            schemes.append({'name': name or builtin or guid[:8],
+                            'guid': guid, 'builtin': builtin})
+        return schemes or None
+    except Exception:
+        return None
+
+
 def power_schemes():
-    hw = read_json(F_HARDWARE, {}) or {}
-    return (hw.get('power') or {}).get('schemes') or []
+    """列出本机电源计划：优先实时 powercfg /l，快照仅作名称/顺序兜底。
+
+    换电脑后硬件快照里的 GUID 会失效，不能再用快照 GUID 下发切换指令。
+    这里只借用快照的「名称列表」保证界面项齐全，GUID 一律以本机实时为准。
+    """
+    now = time.time()
+    live = None
+    if _PWR_CACHE['schemes'] is not None and now - _PWR_CACHE['ts'] < 5:
+        live = _PWR_CACHE['schemes']
+    else:
+        live = _query_power_schemes()
+        if live:
+            _PWR_CACHE['schemes'] = live
+            _PWR_CACHE['ts'] = now
+    snap = ((read_json(F_HARDWARE, {}) or {}).get('power') or {}).get('schemes') or []
+    # 以快照顺序为骨架；本机有同名方案就用实时 GUID 覆盖，没有则补进来
+    ordered = []
+    used = set()
+    for s in snap:
+        nm = str(s.get('name') or '').strip()
+        if not nm or nm in used:
+            continue
+        used.add(nm)
+        hit = next((x for x in (live or []) if x['name'] == nm or x.get('builtin') == nm), None)
+        if hit:
+            ordered.append(dict(hit))
+        else:
+            # 本机查不到该方案（例如新机未启用卓越性能），用内置 GUID 兜底
+            guid = POWER_BUILTIN_GUID.get(nm) or ULTIMATE_TEMPLATE_GUID
+            ordered.append({'name': nm, 'guid': guid, 'builtin': nm})
+    for x in (live or []):
+        if x['name'] not in used:
+            used.add(x['name'])
+            ordered.append(dict(x))
+    return ordered or snap
+
+
+def _ensure_ultimate():
+    """确保本机存在「卓越性能」方案，返回 (guid, error)。
+
+    该方案默认隐藏，需 duplicatescheme 生成本机 GUID；若已存在则复用。
+    """
+    live = _query_power_schemes() or []
+    for x in live:
+        if x.get('builtin') == '卓越性能' or '卓越' in x['name'] or 'ultimate' in x['name'].lower():
+            return x['guid'], None
+    try:
+        p = subprocess.run(['powercfg', '-duplicatescheme', ULTIMATE_TEMPLATE_GUID],
+                           capture_output=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+        out = _decode_powercfg(p.stdout)
+        m = re.search(r'GUID:\s*([0-9a-fA-F\-]{36})', out)
+        if p.returncode == 0 and m:
+            _PWR_CACHE['ts'] = 0.0
+            return m.group(1).strip().lower(), None
+        err = (_decode_powercfg(p.stderr) or out).strip()[:120]
+        return None, err or ('powercfg 返回 %d' % p.returncode)
+    except Exception as e:
+        return None, str(e)
 
 
 def set_power(name_or_guid):
+    """切换电源计划：GUID 一律取本机实时值，名称用内置 GUID 兜底。"""
+    target = str(name_or_guid or '').strip()
+    if not target:
+        return False, '未指定电源计划'
     schemes = power_schemes()
-    guid = name_or_guid
+    matched = None
     for s in schemes:
-        if s.get('name') == name_or_guid:
-            guid = s.get('guid')
+        if (target == s.get('name') or target == s.get('builtin') or
+                target.lower() == str(s.get('guid') or '').lower()):
+            matched = s
             break
+    guid = (matched or {}).get('guid')
+    is_ultimate = (target == '卓越性能' or (matched or {}).get('builtin') == '卓越性能' or
+                   (matched or {}).get('guid') == ULTIMATE_TEMPLATE_GUID)
+    if is_ultimate:
+        guid, err = _ensure_ultimate()
+        if err:
+            return False, '启用卓越性能失败：%s' % err
+    if not guid:
+        guid = POWER_BUILTIN_GUID.get(target)
     if not guid:
         return False, '未找到电源计划'
     try:
         p = subprocess.run(['powercfg', '/s', guid], capture_output=True,
-                           timeout=8, creationflags=CREATE_NO_WINDOW)
-        return p.returncode == 0, ('成功' if p.returncode == 0 else
-                                  p.stderr.decode('utf-8', 'replace')[:120])
+                           timeout=10, creationflags=CREATE_NO_WINDOW)
+        if p.returncode == 0:
+            return True, '成功'
+        err = (_decode_powercfg(p.stderr) or _decode_powercfg(p.stdout)).strip()[:120]
+        return False, err or ('powercfg 返回 %d' % p.returncode)
     except Exception as e:
         return False, str(e)
 
@@ -986,15 +1191,12 @@ def active_power():
     try:
         p = subprocess.run(['powercfg', '/getactivescheme'], capture_output=True,
                            timeout=8, creationflags=CREATE_NO_WINDOW)
-        raw = p.stdout or b''
-        # 中文 Windows 的 powercfg 输出是 GBK/OEM；GUID 是 ASCII，先按 utf-8 再兜底 gbk
-        out = raw.decode('utf-8', 'replace')
-        if '\ufffd' in out:
-            out = raw.decode('gbk', 'replace')
+        out = _decode_powercfg(p.stdout)
         for s in power_schemes():
             if s.get('guid', '').lower() in out.lower():
                 return s.get('name')
-        return out.strip()[:80]
+        m = re.search(r'\(([^)]*)\)', out)
+        return m.group(1) if m else out.strip()[:80]
     except Exception:
         return '未知'
 

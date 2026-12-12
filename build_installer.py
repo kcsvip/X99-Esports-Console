@@ -63,6 +63,10 @@ LICENSE_TEXT = """X99电竞控制台 · 安装许可说明
     完整许可见安装目录下 LICENSE.txt，源码地址：
     https://github.com/lanseria/Wireless-Device-Battery-Monitor
     本安装包仅原样附带其官方便携版可执行文件，未修改其源码。
+  * PawnIO_setup.exe (PawnIO 2.2.0, namazso, GPL-2.0)
+    官方签名安装包，仅在检测到 X99 硬件监控依赖 PawnIO 且本机缺驱动时静默安装。
+    完整许可见安装目录下 PAWNIO_COPYING.txt；源码：https://github.com/namazso/PawnIO
+    安装包 SHA-256：1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032
   * PySide6 (Qt for Python) —— LGPLv3 / GPL，详见 Qt 官方许可。
   * pyserial —— BSD-3-Clause。
   * hidapi —— 由其项目许可条款约束。
@@ -89,11 +93,17 @@ README_TEXT = """X99电竞控制台  v%s
 
 【首次使用提示】
 0. 首次启动会弹出一次作者与捐赠说明，点「开始使用」即可，之后不再打扰。
-1. 温度 / 风扇控制依赖本机「X99 控制台」的硬件监控程序，
-   若未运行，可在「总览」或「散热」页点「启动硬件监控」。
-2. Windows 11 默认会把新托盘图标收进任务栏 ^ 溢出区，
+1. 温度 / 风扇监控程序（X99硬件监控.exe 与 LibreHardwareMonitor 依赖）已随包内嵌，
+   首次启动会自动部署到 %%LOCALAPPDATA%%\\SYSTEM CONTROL\\hwmon\\，温度数据写在同目录的 data\\，
+   无需单独安装「X99 控制台」。若检测到旧版遗留的「X99控制台」目录，首次启动会自动把
+   配置备份并把它移入回收站（可恢复），计划任务也会一并改名。
+   若监控未运行，可在「总览」或「散热」页点「启动硬件监控」。
+2. X99 硬件监控的 LibreHardwareMonitor 0.9.5+ 依赖 PawnIO 内核驱动。
+   官方签名安装包已随包，安装向导会检测并在缺少时静默安装（返回码 3010 视为成功）；
+   也可在「设置关于 → 数据源与兼容性」手动检测安装。
+3. Windows 11 默认会把新托盘图标收进任务栏 ^ 溢出区，
    点 ^ 把 X99电竞控制台 拖出来即可常驻显示。
-3. 状态栏图标指标、开机自启、悬浮窗在「系统监控」页设置。
+4. 状态栏图标指标、开机自启、悬浮窗在「系统监控」页设置。
 
 【卸载】
 开始菜单 → X99电竞控制台 → 卸载，或「设置 → 应用 → 已安装的应用」。
@@ -164,7 +174,8 @@ def run_pyinstaller():
            '--icon', os.path.join(BUILD, 'setup.ico'),
            '--add-binary', os.path.join(ROOT, '_vendor',
                                         'hid.cp313-win_amd64.pyd') + ';.',
-           '--add-data', os.path.join(ROOT, '_battery') + ';_battery']
+           '--add-data', os.path.join(ROOT, '_battery') + ';_battery',
+           '--add-data', os.path.join(ROOT, '_vendor', 'hwmon') + ';hwmon']
     for n in cfg_names:
         p = os.path.join(ROOT, n)
         if os.path.isfile(p):
@@ -177,7 +188,8 @@ def run_pyinstaller():
     if os.path.isfile(donate):
         cmd += ['--add-data', donate + ';.']
     for m in ('native_core', 'native_theme', 'native_battery', 'native_tray',
-              'native_brand', 'native_update', 'native_hwinfo',
+              'native_brand', 'native_update', 'native_hwinfo', 'native_pawnio',
+              'native_migrate',
               'rgb', 'live_rgb', 'peripherals', 'serial',
               'serial.tools.list_ports'):
         cmd += ['--hidden-import', m]
@@ -247,12 +259,15 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"; Flags: unchecked
 Name: "startupicon"; Description: "开机自动启动控制台"; GroupDescription: "附加任务:"; Flags: unchecked
+Name: "pawnio"; Description: "检测并安装硬件监控所需的 PawnIO 驱动（需要管理员授权）"; GroupDescription: "附加任务:"
 
 [Files]
 Source: "..\dist\SYSTEM CONTROL\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "安装说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\X99.ico"; DestDir: "{app}"; Flags: ignoreversion
+__PAWNIO_FILE_LINE__
+__PAWNIO_LICENSE_LINE__
 
 [Icons]
 Name: "{group}\X99电竞控制台"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\X99.ico"; IconIndex: 0; WorkingDir: "{app}"
@@ -273,15 +288,109 @@ Type: files; Name: "{userstartup}\X99控制台.lnk"
 Type: files; Name: "{autodesktop}\SYSTEM CONTROL.lnk"
 Type: files; Name: "{autodesktop}\X99控制台.lnk"
 Type: files; Name: "{group}\SYSTEM CONTROL 本机控制台.lnk"
+
+[Code]
+const
+  PawnIoDownloadPage = 'https://pawnio.eu/';
+
+{ LibreHardwareMonitor 0.9.5+ 的 DLL 内含 PawnIO 字符串；旧版是 WinRing0。 }
+function LhmRequiresPawnIO(): Boolean;
+var
+  Path: string;
+  Content: AnsiString;
+begin
+  Result := False;
+  Path := ExpandConstant('{localappdata}\SYSTEM CONTROL\hwmon\LibreHardwareMonitorLib.dll');
+  { 全新机器还没部署 LHM DLL：本平台使用 0.9.6/PawnIO，按需要驱动处理 }
+  if not FileExists(Path) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not LoadStringFromFile(Path, Content) then Exit;
+  Result := (Pos('PawnIO', Content) > 0) or (Pos('pawnio', Content) > 0);
+end;
+
+function PawnIoPresent(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{pf}\PawnIO\PawnIO.sys')) or
+            FileExists(ExpandConstant('{sys}\PawnIO.sys')) or
+            RegKeyExists(HKEY_LOCAL_MACHINE,
+              'SYSTEM\CurrentControlSet\Services\PawnIO');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  SetupPath, Msg: string;
+  Rc: Integer;
+  Launched: Boolean;
+begin
+  if (CurStep <> ssPostInstall) or (not WizardIsTaskSelected('pawnio')) then Exit;
+  if (not LhmRequiresPawnIO()) or PawnIoPresent() then Exit;
+
+  SetupPath := ExpandConstant('{app}\PawnIO_setup.exe');
+  if __PAWNIO_BUNDLED__ and FileExists(SetupPath) then
+  begin
+    Launched := ShellExec('runas', SetupPath, '-install -silent', '', SW_HIDE,
+                          ewWaitUntilTerminated, Rc);
+    if Launched and ((Rc = 0) or (Rc = 3010)) then
+      Log('PawnIO silent install succeeded, rc=' + IntToStr(Rc))
+    else
+    begin
+      Msg := 'PawnIO 驱动安装未成功（退出码 ' + IntToStr(Rc) + '）。' + #13#10 +
+             '请从 ' + PawnIoDownloadPage + ' 下载官方签名版后手动安装，' +
+             '再重启 X99 硬件监控。';
+      MsgBox(Msg, mbError, MB_OK);
+    end;
+  end
+  else
+  begin
+    Msg := '检测到本机 X99 硬件监控依赖 PawnIO 驱动，但尚未安装。' + #13#10 +
+           '未检测到随包官方安装包，请从 ' + PawnIoDownloadPage +
+           ' 下载 PawnIO_setup.exe；也可在控制台「设置关于 → 数据源与兼容性」' +
+           '点「检测 / 安装 PawnIO 驱动」自动下载安装。';
+    MsgBox(Msg, mbInformation, MB_OK);
+  end;
+end;
 '''
+
+
+def pawnio_source():
+    """可选：把官方签名的 PawnIO_setup.exe 随安装包一起分发。"""
+    for p in (os.path.join(ROOT, 'PawnIO_setup.exe'),
+              os.path.join(ROOT, '_vendor', 'PawnIO_setup.exe'),
+              os.path.join(ROOT, 'assets', 'PawnIO_setup.exe')):
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def run_inno():
     if not os.path.isfile(ISCC):
         raise RuntimeError('未找到 ISCC.exe: %s' % ISCC)
+    src = pawnio_source()
+    bundled = bool(src)
+    license_src = os.path.join(ROOT, '_vendor', 'PAWNIO_COPYING.txt')
+    have_license = bundled and os.path.isfile(license_src)
+    if bundled:
+        import shutil
+        shutil.copy2(src, os.path.join(BUILD, 'PawnIO_setup.exe'))
+        if have_license:
+            shutil.copy2(license_src, os.path.join(BUILD, 'PAWNIO_COPYING.txt'))
+        print('    随包 PawnIO 安装包:', src)
+    else:
+        print('    未找到 PawnIO_setup.exe：安装器改为提示用户下载/客户端一键安装')
     iss = os.path.join(BUILD, 'installer.iss')
+    files_line = ('Source: "PawnIO_setup.exe"; DestDir: "{app}"; '
+                  'Flags: ignoreversion' if bundled else '')
+    license_line = ('Source: "PAWNIO_COPYING.txt"; DestDir: "{app}"; '
+                    'Flags: ignoreversion' if have_license else '')
+    script = (ISS.replace('__VERSION__', VERSION)
+                 .replace('__PAWNIO_FILE_LINE__', files_line)
+                 .replace('__PAWNIO_LICENSE_LINE__', license_line)
+                 .replace('__PAWNIO_BUNDLED__', 'True' if bundled else 'False'))
     with open(iss, 'w', encoding='utf-8-sig') as f:
-        f.write(ISS.replace('__VERSION__', VERSION))
+        f.write(script)
     print('[3/4] Inno Setup 开始编译安装包...')
     r = subprocess.run([ISCC, '/Q', '/O' + OUT, iss], cwd=BUILD, timeout=900)
     if r.returncode != 0:

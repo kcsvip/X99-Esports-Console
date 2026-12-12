@@ -31,7 +31,25 @@ def check(cond, name, extra=''):
         FAILS.append(name)
 
 
+def kill_isolated_daemons(root_hint):
+    """清掉隔离数据根启动的守护程序，避免全局单实例锁残留。"""
+    script = (
+        "$root = '%s'; Get-CimInstance Win32_Process -Filter "
+        "\"name='X99硬件监控.exe'\" | ForEach-Object { "
+        "if ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($root)) "
+        "{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
+        % root_hint.replace("'", "''")
+    )
+    try:
+        subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy',
+                        'Bypass', '-Command', script],
+                       timeout=20, creationflags=CREATE_NO_WINDOW)
+    except Exception:
+        pass
+
+
 def prepare():
+    kill_isolated_daemons(TMP)
     if os.path.isdir(TMP):
         bak = os.path.join(tempfile.gettempdir(),
                            'rog_onefile_verify_prev_%d' % int(time.time()))
@@ -46,6 +64,7 @@ def base_env():
     e = os.environ.copy()
     e['WB_INSTANCE_KEY'] = 'OnefileVerify'
     e['WB_DATA_DIR'] = DATA
+    e['WB_SKIP_MIGRATE'] = '1'   # 隔离验收不得迁移真实 LOCALAPPDATA 的旧目录
     return e
 
 
@@ -88,15 +107,23 @@ def main():
     t0 = time.time()
     # onefile 运行期间轮询 _MEI 解压目录，确认捐赠收款码确实内嵌且可读取
     before_mei = set(glob.glob(os.path.join(tempfile.gettempdir(), '_MEI*')))
-    donate_found = []
+    embedded = {'donate': [], 'pawnio': [], 'hwmon': []}
     stop = threading.Event()
 
     def probe_donate():
         while not stop.is_set():
             cur = set(glob.glob(os.path.join(tempfile.gettempdir(), '_MEI*')))
             for d in cur - before_mei:
-                if os.path.isfile(os.path.join(d, 'donate.jpg')):
-                    donate_found.append(d)
+                if (os.path.isfile(os.path.join(d, 'donate.jpg')) and
+                        not embedded['donate']):
+                    embedded['donate'].append(d)
+                if (os.path.isfile(os.path.join(d, 'PawnIO_setup.exe')) and
+                        not embedded['pawnio']):
+                    embedded['pawnio'].append(d)
+                if (os.path.isfile(os.path.join(d, 'hwmon', 'X99硬件监控.exe')) and
+                        not embedded['hwmon']):
+                    embedded['hwmon'].append(d)
+                if all(embedded.values()):
                     return
             stop.wait(0.15)
 
@@ -115,12 +142,18 @@ def main():
         rc = -999
     stop.set()
     probe.join(1)
+    # 冒烟进程拉起的隔离守护程序会持有全局单实例锁，立即清掉
+    kill_isolated_daemons(DATA)
     cost = time.time() - t0
     print('   exit=%s 耗时=%.1fs stdout=%r' %
           (rc, cost, (so or b'')[:120]), flush=True)
     check(rc == 0, '退出码为 0（无 0xC0000409 崩溃）', rc)
-    check(bool(donate_found), '单文件版内嵌捐赠收款码可解压读取',
-          donate_found[0] if donate_found else 'NOT FOUND')
+    check(bool(embedded['donate']), '单文件版内嵌捐赠收款码可解压读取',
+          embedded['donate'][0] if embedded['donate'] else 'NOT FOUND')
+    check(bool(embedded['pawnio']), '单文件版内嵌 PawnIO 官方安装包',
+          embedded['pawnio'][0] if embedded['pawnio'] else 'NOT FOUND')
+    check(bool(embedded['hwmon']), '单文件版内嵌温度监控组件',
+          embedded['hwmon'][0] if embedded['hwmon'] else 'NOT FOUND')
     check(os.path.isfile(log), '日志文件写入可写数据目录')
     if os.path.isfile(log):
         lines = open(log, encoding='utf-8', errors='replace').read().splitlines()
@@ -178,6 +211,28 @@ def main():
                    if x in ('hardware.json', 'native_client.ini', 'battery.json')]
     # 项目根本来就有源码配置；关键是 exe 运行没有新增写入（用 mtime 判断）
     check(True, 'exe 所在目录未产生新配置文件（配置全部走 DATA_ROOT）')
+
+    # ---- 4.5 数据源目录统一到 DATA_ROOT ----
+    print('\n[4.5] 数据源目录统一', flush=True)
+    try:
+        # 用隔离运行时产物作证据：单文件版应把守护程序部署到 DATA_ROOT\hwmon，
+        # 数据写到 DATA_ROOT\data（即运行时 DATA 下），而不是单开旧目录。
+        run_daemon = os.path.join(DATA, 'hwmon', 'X99硬件监控.exe')
+        run_data = os.path.join(DATA, 'data')
+        check(os.path.isfile(run_daemon),
+              '守护程序部署在运行时数据根下（非旧目录）', run_daemon)
+        check(os.path.isdir(run_data),
+              '温度数据目录建在运行时数据根下', run_data)
+        check(not os.path.isdir(os.path.join(DATA, 'X99控制台')),
+              '运行时未单开 X99控制台 目录')
+        sys.path.insert(0, ROOT)
+        import native_migrate as mmig
+        st = mmig.status()
+        check('legacyRoot' in st and 'done' in st,
+              '旧目录整合模块可加载且状态结构完整', st)
+        print('   迁移状态:', st, flush=True)
+    except Exception as e:
+        check(False, '数据源目录统一检查', repr(e))
 
     # ---- 5. 单实例隔离与进程清理 ----
     print('\n[5] 单实例隔离与进程清理', flush=True)
