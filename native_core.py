@@ -86,6 +86,7 @@ ROOT = DATA_ROOT
 F_HW = os.path.join(HW_DATA, 'hwmon.json')
 F_CMD = os.path.join(HW_DATA, 'hwmon_cmd.json')
 F_RES = os.path.join(HW_DATA, 'hwmon_result.json')
+F_TREE = os.path.join(HW_DATA, 'hwmon_tree.txt')
 
 F_HARDWARE = os.path.join(ROOT, 'hardware.json')
 F_AUTOFAN = os.path.join(ROOT, 'autofan.json')
@@ -418,6 +419,57 @@ def set_fan(action='status', index=-1, value=60):
                 return True, r
         time.sleep(0.12)
     return False, {'error': '硬件监控未响应（4 秒超时）'}
+
+
+def export_hw_tree(timeout=6.0):
+    """请求硬件监控导出 LHM 原生硬件树到 hwmon_tree.txt，返回 (ok, text/err)。
+
+    监控程序收到 hwmon_cmd.json 里的 {'a':'tree'} 后，会把它枚举到的所有
+    硬件（含 SuperIO 芯片型号与基地址、温度、风扇、控制通道）写成文本。
+    这是定位「DLL 支持芯片但探测不到」类问题的关键证据：能直接看出
+    SuperIO 是否被枚举、有没有因为非标准 I/O 地址被 LHM 丢弃。
+    """
+    if not hwmon_daemon_path():
+        return False, '硬件监控未部署或未运行'
+    try:
+        if os.path.isfile(F_TREE):
+            os.remove(F_TREE)
+        write_json(F_CMD, {'a': 'tree'})
+    except Exception as e:
+        return False, '导出命令写入失败: %s' % e
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.isfile(F_TREE):
+            try:
+                with open(F_TREE, 'r', encoding='utf-8', errors='replace') as f:
+                    txt = f.read()
+                return (bool(txt.strip()), txt if txt.strip()
+                        else '硬件树为空')
+            except Exception as e:
+                return False, '读取硬件树失败: %s' % e
+        time.sleep(0.12)
+    return False, '硬件监控未在 %ss 内导出硬件树（请确认监控进程在运行）' % int(timeout)
+
+
+def hw_diagnostic_report():
+    """汇总导出报告所需的关键信息（原始文本，含本机路径，供用户自行脱敏后提交）。"""
+    parts = []
+    ok, tree = export_hw_tree()
+    parts.append('== 硬件树（LHM 原生探测结果）==')
+    parts.append(tree if ok else '[导出失败] %s' % tree)
+    hw = read_hwmon()
+    parts.append('')
+    parts.append('== hwmon.json 关键字段 ==')
+    for k in ('ts', 'ok', 'cpu_package', 'cpu_max', 'cpu_avg', 'cpu_mhz',
+              'cpu_mhz_max', 'mobo', 'superio'):
+        parts.append('%s = %s' % (k, hw.get(k)))
+    parts.append('fans = %s' % json.dumps(hw.get('fans') or [], ensure_ascii=False))
+    parts.append('controls = %s' % json.dumps(hw.get('controls') or [], ensure_ascii=False))
+    health = hwmon_health(hw, log_change=False)
+    parts.append('')
+    parts.append('== 数据源健康状态 ==')
+    parts.append(json.dumps(health, ensure_ascii=False))
+    return '\n'.join(parts)
 
 
 def fan_current(hw):

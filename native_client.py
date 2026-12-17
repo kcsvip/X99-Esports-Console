@@ -33,7 +33,7 @@ try:
         QVBoxLayout, QHBoxLayout, QGridLayout, QStackedWidget, QScrollArea,
         QSizeGrip, QSystemTrayIcon, QMenu, QSlider, QCheckBox, QComboBox,
         QSpinBox, QLineEdit, QColorDialog, QTableWidget, QTableWidgetItem, QListWidget,
-        QMessageBox, QSizePolicy, QAbstractItemView, QDialog)
+        QMessageBox, QSizePolicy, QAbstractItemView, QDialog, QPlainTextEdit)
     _QT_ERR = None
 except Exception as _e:                                   # pragma: no cover
     _QT_ERR = _e
@@ -3001,6 +3001,11 @@ class NativeWindow(QMainWindow):
         b_pawnio.clicked.connect(self.do_pawnio_fix)
         self.pawnio_fix = b_pawnio
         v2.addWidget(self.row(b_pawnio, stretch=True))
+        b_tree = QPushButton('导出硬件检测报告（排查温度/风扇读不到）')
+        b_tree.setObjectName('ghost')
+        b_tree.clicked.connect(self.do_export_hw_report)
+        self.tree_btn = b_tree
+        v2.addWidget(self.row(b_tree, stretch=True))
         self.refresh_pawnio_status()
         # 仅当旧目录仍存在时提供手动整合入口（失败可重试）
         if core.FROZEN and migrate.status()['legacyExists']:
@@ -4251,6 +4256,52 @@ class NativeWindow(QMainWindow):
                 msgbox('PawnIO 安装失败：%s\n\n可手动下载：https://pawnio.eu/'
                        % r.get('error'))
             self.refresh_pawnio_status()
+
+        self.bg(_run, _done)
+
+    def do_export_hw_report(self):
+        """导出 LHM 原生硬件树 + hwmon 快照，供Issue定位 SuperIO 探测问题。"""
+        self.tree_btn.setEnabled(False)
+        self.tree_btn.setText('正在导出硬件检测报告…')
+
+        def _done(report):
+            self.tree_btn.setEnabled(True)
+            self.tree_btn.setText('导出硬件检测报告（排查温度/风扇读不到）')
+            dlg = QDialog(self)
+            dlg.setWindowTitle('硬件检测报告 · 可复制提交到 Issue')
+            dlg.setWindowIcon(make_icon())
+            dlg.setStyleSheet(self._dialog_qss())
+            dlg.setMinimumSize(760, 560)
+            v = QVBoxLayout(dlg)
+            tip = QLabel('下面是 LibreHardwareMonitor 原生探测结果 + 数据快照。'
+                         '若温度/风扇读不到，请把「硬件树」整段贴到 Issue——'
+                         '它能直接显示 SuperIO 是否枚举、以及是否因 I/O 地址被丢弃。'
+                         '提交前请自行删除主机名 / 用户名 / 路径。')
+            tip.setObjectName('dim'); tip.setWordWrap(True)
+            v.addWidget(tip)
+            box = QPlainTextEdit()
+            box.setReadOnly(True)
+            box.setPlainText(report)
+            box.setStyleSheet(
+                'QPlainTextEdit { background:#0a0d13; color:#cdd6e6; '
+                'font-family:Consolas,monospace; font-size:11px; border:1px solid #2b3242; }')
+            v.addWidget(box, 1)
+            row = QHBoxLayout()
+            b_copy = QPushButton('全部复制')
+            b_copy.clicked.connect(lambda: (
+                QApplication.clipboard().setText(box.toPlainText()),
+                self.notify('硬件检测报告已复制到剪贴板')))
+            b_close = QPushButton('关闭')
+            b_close.clicked.connect(dlg.accept)
+            row.addStretch(1); row.addWidget(b_copy); row.addWidget(b_close)
+            v.addLayout(row)
+            dlg.exec()
+
+        def _run():
+            try:
+                return core.hw_diagnostic_report()
+            except Exception as e:
+                return '导出失败: %s\n%s' % (e, traceback.format_exc())
 
         self.bg(_run, _done)
 
