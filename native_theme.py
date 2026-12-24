@@ -158,6 +158,31 @@ QSizeGrip { background: transparent; }
 QMenu { background: #12161e; border: 1px solid #2b3040; border-radius: 6px; padding: 5px; }
 QMenu::item { padding: 7px 22px; border-radius: 4px; font-size: 12px; }
 QMenu::item:selected { background: __ACCENT__; color: #fff; }
+/* ---- 通用按钮兜底：没有 objectName 的按钮不再回落到系统浅灰外观 ---- */
+QPushButton { background: #1a1e28; color: #dfe4ee; border: 1px solid #2b3040;
+              border-radius: 6px; padding: 6px 14px; font-size: 12px; min-height: 16px; }
+QPushButton:hover { background: #232936; border-color: #3a4152; }
+QPushButton:pressed { background: #151922; }
+QPushButton:disabled { background: #161a22; color: #6f788c; border-color: #232936; }
+QPushButton:default { border-color: __ACCENT__; }
+/* ---- 左侧导航按钮是自绘控件（图标 + 文字）：必须显式锁死尺寸，
+       否则会被上面的通用按钮兜底按 padding/min-height 重新算出 30px 高，
+       图标下方的中文文字直接被裁到控件外，看起来就是"功能栏没字" ---- */
+QPushButton#navbtn { background: transparent; border: none; padding: 0;
+                     min-width: 90px; max-width: 90px;
+                     min-height: 60px; max-height: 60px; }
+QPushButton#navbtn:hover { background: #161a22; }
+QPushButton#navbtn[active="true"] { background: rgba(__ACCENT_RGB__,.10); }
+/* ---- 独立顶层窗口（弹窗 / 消息框 / 文件框）也要跟主题一致 ---- */
+QDialog, QMessageBox, QFileDialog, QInputDialog { background: #0d1016; color: #e9ecf4; }
+QMessageBox { background: #0d1016; }
+QMessageBox QLabel { color: #dfe4ee; font-size: 12px; }
+QMessageBox QLabel#qt_msgbox_label { color: #dfe4ee; }
+QMessageBox QLabel#qt_msgbox_informativelabel { color: #9aa3b5; font-size: 11px; }
+QMessageBox QPushButton { min-width: 78px; }
+QDialog QPlainTextEdit, QDialog QTextEdit { background: #0b0e14; border: 1px solid #212632;
+              border-radius: 6px; color: #dfe4ee; font-size: 11px; }
+QToolTip { background: #12161e; color: #e9ecf4; border: 1px solid #2b3040; padding: 4px 7px; }
 """
 
 
@@ -171,6 +196,139 @@ def qss(accent='#ff3b30'):
             .replace('__TEXT__', TEXT)
             .replace('__FONT__', FONT_UI)
             .replace('__MONO__', FONT_MONO))
+
+
+def apply_dark_titlebar(widget, dark=True):
+    """把 Windows 原生标题栏切成深色。
+
+    Qt 不会跟随自绘深色主题去改标题栏，弹窗默认是白条 + 系统边框，
+    跟深色内容拼在一起就是“色对不上”，这里用 DWM 属性强制深色。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        for attr in (20, 19):          # 20: Win10 1809+ / 19: 早期预览版编号
+            try:
+                hr = dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), attr,
+                                               ctypes.byref(val), ctypes.sizeof(val))
+                if hr == 0:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def style_top_level(widget, accent='#ff3b30', qss_text=None):
+    """给弹窗类独立顶层窗口补齐主题：深色调色板 + 深色标题栏 (+ 可选样式表)。
+
+    主窗口的 QSS 不会传播到 QDialog / QMessageBox 这类顶层窗口，
+    只设样式表仍会露出系统默认浅色调色板（图标区、滚动条、原生控件），
+    所以这里连 QPalette 一起换掉。
+    """
+    try:
+        from PySide6.QtGui import QPalette
+        pal = QPalette(widget.palette())
+        for role, color in ((QPalette.ColorRole.Window, '#0d1016'),
+                            (QPalette.ColorRole.WindowText, TEXT),
+                            (QPalette.ColorRole.Base, '#0e1117'),
+                            (QPalette.ColorRole.AlternateBase, '#12161e'),
+                            (QPalette.ColorRole.Text, TEXT),
+                            (QPalette.ColorRole.Button, '#1a1e28'),
+                            (QPalette.ColorRole.ButtonText, TEXT),
+                            (QPalette.ColorRole.ToolTipBase, '#12161e'),
+                            (QPalette.ColorRole.ToolTipText, TEXT),
+                            (QPalette.ColorRole.Highlight, accent),
+                            (QPalette.ColorRole.HighlightedText, '#ffffff')):
+            try:
+                pal.setColor(role, QColor(color))
+            except Exception:
+                pass
+        widget.setPalette(pal)
+    except Exception:
+        pass
+    if qss_text:
+        try:
+            widget.setStyleSheet(qss_text)
+        except Exception:
+            pass
+    apply_dark_titlebar(widget)
+    localize_buttons(widget)      # Yes/No/OK → 是/否/确定
+    return widget
+
+
+_CN_BUTTON = {
+    'Yes': '是', 'No': '否', 'Ok': '确定', 'Cancel': '取消',
+    'Close': '关闭', 'Save': '保存', 'SaveAll': '全部保存',
+    'Discard': '不保存', 'Apply': '应用', 'Reset': '重置',
+    'RestoreDefaults': '恢复默认', 'Retry': '重试', 'Ignore': '忽略',
+    'Abort': '中止', 'Open': '打开', 'Help': '帮助',
+    'YesToAll': '全部是', 'NoToAll': '全部否',
+    # Qt 内置取色 / 文件对话框在没装翻译时露出来的英文文案
+    'OK': '确定',
+    'Pick Screen Color': '拾取屏幕颜色',
+    'Add to Custom Colors': '添加到自定义颜色',
+    'Custom Colors': '自定义颜色',
+    'Basic colors': '基本颜色',
+    'Hue': '色相', 'Sat': '饱和', 'Val': '明度',
+    'Red': '红', 'Green': '绿', 'Blue': '蓝', 'Alpha': '透明度',
+}
+
+
+def localize_buttons(widget):
+    """把对话框里的英文标准按钮改成中文。
+
+    主窗口没有加载 Qt 中文翻译包（qtbase_zh_CN.qm），QMessageBox 的标准
+    按钮会直接显示 Yes / No / OK。这里按标准按钮枚举手工覆盖文案，
+    不依赖打包时是否带上了翻译文件，换机器也不会退回英文。
+    """
+    try:
+        from PySide6.QtWidgets import QMessageBox, QDialogButtonBox
+        if isinstance(widget, QMessageBox):
+            for b in widget.buttons():
+                std = widget.standardButton(b)
+                cn = _CN_BUTTON.get(getattr(std, 'name', ''))
+                if cn:
+                    b.setText(cn)
+            return widget
+        for box in widget.findChildren(QDialogButtonBox):
+            for b in box.buttons():
+                std = box.standardButton(b)
+                cn = _CN_BUTTON.get(getattr(std, 'name', ''))
+                if cn:
+                    b.setText(cn)
+    except Exception:
+        pass
+    return widget
+
+
+def localize_deep(widget):
+    """把对话框里所有英文按钮 / 内置文案换成中文（含 QColorDialog 内部按钮）。
+
+    没有加载 Qt 中文翻译包时，QColorDialog 会露出
+    Pick Screen Color / Add to Custom Colors / OK / Cancel，
+    QMessageBox 会露出 Yes / No。这里逐个子控件兜底改名。
+    """
+    try:
+        from PySide6.QtWidgets import QPushButton, QLabel
+        localize_buttons(widget)
+        for b in widget.findChildren(QPushButton):
+            cn = _CN_BUTTON.get((b.text() or '').replace('&', '').strip())
+            if cn:
+                b.setText(cn)
+        for lab in widget.findChildren(QLabel):
+            cn = _CN_BUTTON.get((lab.text() or '').replace('&', '').strip())
+            if cn:
+                lab.setText(cn)
+    except Exception:
+        pass
+    return widget
 
 
 def chip(text, active=False):

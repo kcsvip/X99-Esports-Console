@@ -127,6 +127,8 @@ PREFS_DEFAULT = {
     'historyRange': 60,        # 历史范围（分钟）
     'autoUpdate': True,        # 启动时静默检查 GitHub Release
     'welcomeShown': False,     # 首次启动的作者 / 捐赠说明是否已展示
+    # 采集守护提权计划任务：用户拒绝过 UAC 授权后不再每次启动打扰
+    'daemonTaskDeclined': False,
 }
 
 
@@ -259,6 +261,32 @@ def worker_env(extra=None):
 # 所有 PowerShell 调用串行化，既能消除竞争，也便于定位真实错误。
 _PS_LOCK = threading.Lock()
 
+# -EncodedCommand 只解决了「传进去」的编码，回程仍按控制台代码页输出：
+# PowerShell 5.1 会把含中文的路径 / 进程名按 GBK 写出，Python 侧按 UTF-8 解
+# 就成了 U+FFFD（X99硬件监控.exe -> X99?????.exe），于是 daemon_task_status()
+# 的路径比对永远不相等、任务被判成「未提权」。内联脚本统一先把输出编码切到
+# UTF-8，解码端再留一次 GBK 兜底。
+_PS_UTF8_PREFIX = (
+    "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}; "
+)
+
+
+def _ps_wrap(script):
+    """给内联 PowerShell 脚本套上 UTF-8 输出前缀。"""
+    return _PS_UTF8_PREFIX + script
+
+
+def _ps_decode(raw):
+    """优先按 UTF-8 解码 PowerShell 输出，失败时回退系统代码页 GBK。"""
+    if isinstance(raw, str):
+        return raw
+    raw = raw or b''
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw.decode('gbk', 'replace')
+
 
 def ps_run(script, timeout=20):
     """执行 PowerShell 并把脚本中的 JSON 结果解析出来。
@@ -266,12 +294,12 @@ def ps_run(script, timeout=20):
     用 -EncodedCommand（UTF-16LE base64）传递，彻底避开命令行中文编码问题。
     """
     with _PS_LOCK:
-        enc = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+        enc = base64.b64encode(_ps_wrap(script).encode('utf-16le')).decode('ascii')
         proc = subprocess.run(
             ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
              '-EncodedCommand', enc],
             capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
-        out = proc.stdout.decode('utf-8', 'replace')
+        out = _ps_decode(proc.stdout)
         a, b = out.find('{'), out.rfind('}')
         if a < 0 or b <= a:
             raise RuntimeError('采集结果为空或格式异常（rc=%s, stdout=%r）'
@@ -378,22 +406,572 @@ def hwmon_daemon_path():
     return None
 
 
+# ---------------------------------------------------------------------------
+# 高权限采集守护的计划任务
+# ---------------------------------------------------------------------------
+# X99硬件监控.exe 通过 PawnIO 读 MSR / Super I/O，而 PawnIO 设备对象
+# （ROOT\PAWNIO\0000）的 DACL 只给 SYSTEM 与 Administrators 完全访问权。
+# 控制台若用普通权限 Popen 拉起它，LHM 的 c.Open() 会静默降级：进程活着、
+# GPU 走 IGCL 仍有温度，但 CPU 温度/时钟/功耗全空、Super I/O 枚举为空。
+# 因此守护程序必须跑在提权上下文。为避免控制台整体提权（界面/托盘不宜提权），
+# 用「RunLevel=Highest 的计划任务」承载提权：任务由管理员注册一次，
+# 之后普通用户用 schtasks /Run 启动它，由任务计划服务发放提权令牌，不再弹 UAC。
+HWMON_TASK = 'SYSTEM CONTROL-硬件监控'
+HWMON_TASK_OLD = 'X99控制台-硬件监控'
+DAEMON_PROC = 'X99硬件监控.exe'
+
+
+def _psq(s):
+    """PowerShell 单引号字符串字面量转义。"""
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def is_admin():
+    """当前进程是否已提权。"""
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def daemon_running():
+    """守护程序是否已有实例在跑（它是全局单实例，只要有实例即可复用）。"""
+    script = ("$p = @(Get-CimInstance Win32_Process -Filter "
+              "\"name='%s'\"); "
+              "@{'count'=$p.Count;'pids'=@($p.ProcessId)} | ConvertTo-Json -Compress"
+              % DAEMON_PROC)
+    try:
+        r = ps_run(script, timeout=15)
+    except Exception as e:
+        log('查询守护程序进程失败: %r' % e)
+        return {'running': False, 'count': 0, 'error': str(e)}
+    pids = r.get('pids') or []
+    if not isinstance(pids, list):
+        pids = [pids]
+    return {'running': int(r.get('count') or 0) > 0,
+            'count': int(r.get('count') or 0), 'pids': pids}
+
+
+def kill_daemon():
+    """结束所有守护实例。
+
+    守护程序的单实例锁是全局的（不按目录、不按会话）：换实例前不清场，
+    新起的进程会直接「已有实例在跑」退出，提权重启就永远不生效。
+    """
+    script = (
+        "$k = @(); "
+        "Get-CimInstance Win32_Process -Filter \"name='%s'\" | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force "
+        "-ErrorAction SilentlyContinue; $k += $_.ProcessId }; "
+        "@{'killed'=@($k)} | ConvertTo-Json -Compress" % DAEMON_PROC)
+    try:
+        r = ps_run(script, timeout=25)
+    except Exception as e:
+        log('结束守护程序失败: %r' % e)
+        return {'ok': False, 'error': str(e), 'killed': []}
+    killed = r.get('killed') or []
+    if not isinstance(killed, list):
+        killed = [killed]
+    log('已结束守护程序实例: %s' % (killed or '（无）'))
+    return {'ok': True, 'killed': killed}
+
+
+def daemon_task_status():
+    """读取计划任务状态，判断能否用它承载提权启动。"""
+    exe = os.path.join(DATA_ROOT, 'hwmon', DAEMON_PROC)
+    script = (
+        "$r = @{'exists'=$false;'runLevel'='';'state'='';'exe'='';'error'=''}; "
+        "try { $t = Get-ScheduledTask -TaskName %s -ErrorAction Stop; "
+        "  $r.exists = $true; "
+        "  $r.runLevel = [string]$t.Principal.RunLevel; "
+        "  $r.state = [string]$t.State; "
+        "  foreach($a in @($t.Actions)) { "
+        "    if ($a.Execute) { $r.exe = [string]$a.Execute; break } } "
+        "} catch { $r.error = $_.Exception.Message }; "
+        "$r | ConvertTo-Json -Compress" % _psq(HWMON_TASK))
+    try:
+        r = ps_run(script, timeout=20)
+    except Exception as e:
+        return {'exists': False, 'runLevel': '', 'exe': '',
+                'error': '查询计划任务失败: %r' % e}
+    exists = bool(r.get('exists'))
+    run_level = str(r.get('runLevel') or '')
+    task_exe = str(r.get('exe') or '').strip('"')
+    matches = bool(task_exe) and \
+        os.path.normcase(os.path.abspath(task_exe)) == os.path.normcase(exe)
+    return {
+        'name': HWMON_TASK, 'exists': exists, 'runLevel': run_level,
+        'state': str(r.get('state') or ''), 'exe': task_exe,
+        'expectedExe': exe, 'matchesExe': matches,
+        # 只有 Highest 且指向当前守护程序的任务才能真正拿到 Ring0
+        'elevated': exists and run_level.lower() == 'highest' and matches,
+        'error': str(r.get('error') or ''),
+    }
+
+
+def _task_register_ps():
+    """生成注册/覆盖计划任务的 PowerShell（RunLevel=Highest，登录后 20s 启动）。"""
+    exe = os.path.join(DATA_ROOT, 'hwmon', DAEMON_PROC)
+    return (
+        "$name = %s; $exe = %s; "
+        "$u = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; "
+        "$a = New-ScheduledTaskAction -Execute ('\"' + $exe + '\"') "
+        "-WorkingDirectory (Split-Path -Parent $exe); "
+        "$tr = New-ScheduledTaskTrigger -AtLogOn; $tr.Delay = 'PT20S'; "
+        "$p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive "
+        "-RunLevel Highest; "
+        "$s = New-ScheduledTaskSettingsSet "
+        "-ExecutionTimeLimit (New-TimeSpan -Hours 72) "
+        "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+        "-MultipleInstances IgnoreNew -StartWhenAvailable; "
+        "Register-ScheduledTask -TaskName $name -Action $a -Trigger $tr "
+        "-Principal $p -Settings $s -Force -ErrorAction Stop | Out-Null; "
+        "@{'ok'=$true;'name'=$name} | ConvertTo-Json -Compress"
+        % (_psq(HWMON_TASK), _psq(exe)))
+
+
+def install_daemon_task(elevate=True, timeout=120):
+    """注册承载提权的采集守护计划任务。
+
+    已提权时直接注册；未提权时可用 elevate=True 通过 UAC 提权一次性注册
+    （会弹一次 UAC，之后启动守护不再需要提权）。
+    """
+    dep = ensure_hwmon_deployed()
+    if not dep.get('ok'):
+        return {'ok': False, 'error': dep.get('error') or '守护程序未部署'}
+    script = _task_register_ps()
+    elevated = is_admin()
+    try:
+        if elevated:
+            enc = base64.b64encode(_ps_wrap(script).encode('utf-16le')).decode('ascii')
+            proc = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                 '-EncodedCommand', enc],
+                capture_output=True, timeout=timeout,
+                creationflags=CREATE_NO_WINDOW)
+            rc = proc.returncode
+            out = _ps_decode(proc.stdout)
+            err = _ps_decode(proc.stderr)[-400:]
+        elif elevate:
+            # 通过 RunAs 提权执行同一段脚本，等待结果退出码
+            inner = (
+                "$p = Start-Process -FilePath 'powershell.exe' "
+                "-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass',"
+                "'-EncodedCommand',%s) -Verb RunAs -Wait -PassThru; "
+                "exit $p.ExitCode" % _psq(enc_of(_ps_wrap(script))))
+            enc2 = base64.b64encode(_ps_wrap(inner).encode('utf-16le')).decode('ascii')
+            proc = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                 '-EncodedCommand', enc2],
+                capture_output=True, timeout=timeout,
+                creationflags=CREATE_NO_WINDOW)
+            rc = proc.returncode
+            out = _ps_decode(proc.stdout)
+            err = _ps_decode(proc.stderr)[-400:]
+        else:
+            return {'ok': False, 'error': '注册计划任务需要管理员权限',
+                    'needsAdmin': True}
+    except Exception as e:
+        return {'ok': False, 'error': '注册计划任务异常: %r' % e}
+    ok = rc == 0
+    log('注册采集守护计划任务: rc=%s ok=%s %s'
+        % (rc, ok, (err or out)[:300]))
+    return {'ok': ok, 'returncode': rc, 'elevated': elevated,
+            'task': daemon_task_status(),
+            'error': '' if ok else (err or out or 'rc=%s' % rc)}
+
+
+def enc_of(script):
+    """把 PowerShell 脚本文本编码成 -EncodedCommand 可用的 base64。"""
+    return base64.b64encode(script.encode('utf-16le')).decode('ascii')
+
+
+def run_daemon_task(timeout=20):
+    """用任务计划服务启动采集守护（提权令牌由服务发放，客户端不提权、不弹 UAC）。"""
+    script = (
+        "$r = @{'ok'=$false;'error'=''}; "
+        "try { schtasks.exe /Run /TN %s | Out-Null; $r.ok = $true } "
+        "catch { $r.error = $_.Exception.Message }; "
+        "$r | ConvertTo-Json -Compress" % _psq(HWMON_TASK))
+    try:
+        r = ps_run(script, timeout=timeout)
+    except Exception as e:
+        return {'ok': False, 'error': '启动计划任务失败: %r' % e}
+    ok = bool(r.get('ok'))
+    log('通过计划任务启动采集守护: ok=%s %s' % (ok, r.get('error') or ''))
+    return {'ok': ok, 'error': str(r.get('error') or '')}
+
+
+# ---------------------------------------------------------------------------
+# 一键检测并修复（设置关于 → 数据源与兼容性）
+# ---------------------------------------------------------------------------
+# 面向「换了主板 / 换了机器 / 重装系统」的用户：把 平台 → 驱动 → 提权通道 →
+# 传感器枚举 四层一次查清，并把能自动修的修掉。所有结论都来自本机实采，
+# 不依赖主板型号白名单，因此别的 X99 平台（Nuvoton / ITE / Fintek 各家
+# Super I/O）也能直接跑，不会因为「不是 X99M GAMING D3/ARGB」就罢工。
+KNOWN_SUPERIO = (
+    'NCT6776', 'NCT6779', 'NCT6791', 'NCT6792', 'NCT6793', 'NCT6795',
+    'NCT6796', 'NCT6797', 'NCT6798', 'NCT5532', 'NCT6106', 'NCT6683',
+    'IT8620', 'IT8628', 'IT8686', 'IT8688', 'IT8728', 'IT8732', 'IT8772',
+    'F71808', 'F71868', 'F71869', 'F71882', 'F71889',
+)
+
+# 判断某个进程是否跑在提权令牌下：OpenProcess(TokenElevation) 是唯一可靠口径，
+# tasklist 的「用户名」列在高完整性/低完整性之间分不出来。
+_TOKEN_ELEV_PS = r"""
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class TokChk {
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr proc, int access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int len, out int ret);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  public static string Check(int pid) {
+    IntPtr ph = OpenProcess(0x1000, false, pid);
+    if (ph == IntPtr.Zero) return "open:" + Marshal.GetLastWin32Error();
+    IntPtr th;
+    if (!OpenProcessToken(ph, 0x0008, out th)) { CloseHandle(ph); return "token:" + Marshal.GetLastWin32Error(); }
+    int info, ret;
+    bool ok = GetTokenInformation(th, 20, out info, 4, out ret);
+    CloseHandle(th); CloseHandle(ph);
+    if (!ok) return "info:" + Marshal.GetLastWin32Error();
+    return info != 0 ? "yes" : "no";
+  }
+}
+'@
+@{'result'=[TokChk]::Check(%d)} | ConvertTo-Json -Compress
+"""
+
+
+def pid_elevated(pid):
+    """'yes' / 'no' / 'open:5' 这类错误前缀。用于区分「在跑」和「跑对了」。"""
+    try:
+        r = ps_run(_TOKEN_ELEV_PS % int(pid), timeout=40)
+    except Exception as e:
+        return 'error:%r' % e
+    return str(r.get('result') or 'unknown')
+
+
+def daemon_elevated():
+    """守护实例是否跑在提权上下文；没有实例时 elevated 为 None。"""
+    r = daemon_running()
+    if not r.get('running'):
+        return {'running': False, 'elevated': None, 'pids': [], 'detail': {}}
+    detail, pids = {}, []
+    for pid in (r.get('pids') or [])[:4]:
+        try:
+            pid = int(pid)
+        except Exception:
+            continue
+        pids.append(pid)
+        detail[pid] = pid_elevated(pid)
+    return {'running': True,
+            'elevated': any(v == 'yes' for v in detail.values()),
+            'pids': pids, 'detail': detail}
+
+
+def system_profile():
+    """读取系统与平台信息，供体检报告与 Issue 反馈使用。"""
+    script = (
+        "$o = Get-CimInstance Win32_OperatingSystem; "
+        "$p = Get-CimInstance Win32_Processor | Select-Object -First 1; "
+        "$b = Get-CimInstance Win32_BaseBoard | Select-Object -First 1; "
+        "$f = Get-CimInstance Win32_BIOS | Select-Object -First 1; "
+        "@{'os'=('' + $o.Caption); 'build'=('' + $o.BuildNumber); "
+        "'arch'=('' + $o.OSArchitecture); 'cpu'=('' + $p.Name); "
+        "'cores'=$p.NumberOfCores; 'threads'=$p.NumberOfLogicalProcessors; "
+        "'board'=((('' + $b.Manufacturer) + ' ' + ('' + $b.Product)).Trim()); "
+        "'bios'=('' + $f.SMBIOSBIOSVersion)} | ConvertTo-Json -Compress")
+    try:
+        r = ps_run(script, timeout=30)
+    except Exception as e:
+        return {'error': '读取系统信息失败: %r' % e}
+    prof = {}
+    for k in ('os', 'build', 'arch', 'cpu', 'cores', 'threads', 'board', 'bios'):
+        v = r.get(k)
+        prof[k] = v.strip() if isinstance(v, str) else v
+    prof['x99'] = is_x99_platform(prof)
+    return prof
+
+
+def is_x99_platform(prof=None):
+    """粗判是否 X99 / C610 平台：只影响措辞，不作为功能门槛。"""
+    txt = ('%s %s' % ((prof or {}).get('cpu') or '', (prof or {}).get('board') or '')).upper()
+    for m in ('X99', 'C610', 'E5-16', 'E5-26', 'E5-46', 'XEON E5', 'I7-58', 'I7-59'):
+        if m in txt:
+            return True
+    return False
+
+
+def selfcheck():
+    """四层体检。返回 {items, profile, health, summary}。"""
+    items = []
+
+    def add(key, title, level, detail, fixable=False):
+        items.append({'key': key, 'title': title, 'level': level,
+                      'detail': detail, 'fixable': bool(fixable)})
+
+    prof = system_profile()
+    if prof.get('error'):
+        add('platform', '系统与平台', 'warn', prof['error'])
+    else:
+        add('platform', '系统与平台', 'ok',
+            '%s（%s）· CPU：%s（%s 核 %s 线程）· 主板：%s · BIOS：%s'
+            % (prof.get('os') or '-', prof.get('arch') or '-',
+               prof.get('cpu') or '-', prof.get('cores'), prof.get('threads'),
+               prof.get('board') or '未读取到', prof.get('bios') or '-'))
+        if not prof.get('x99'):
+            add('platform_x99', '平台识别', 'warn',
+                '未识别为 X99 / C610 平台，功能仍会尽量启用；'
+                'Super I/O 与风扇通道取决于主板芯片是否被监控组件收录。')
+
+    # ---- 驱动层 ----
+    drv_state = {'needed': False, 'installed': True, 'message': ''}
+    try:
+        import native_pawnio as _pawnio
+        drv_state = _pawnio.status()
+        if (not drv_state.get('needed')) or drv_state.get('installed'):
+            add('driver', '内核驱动（PawnIO）', 'ok', drv_state.get('message') or '已就绪')
+        else:
+            add('driver', '内核驱动（PawnIO）', 'fail',
+                '未安装 PawnIO：监控进程会「假成功」——快照在刷新、显卡温度正常，'
+                '但 CPU 温度 / 频率 / Super I/O 全空。', fixable=True)
+    except Exception as e:
+        add('driver', '内核驱动（PawnIO）', 'warn', '驱动状态检测失败：%r' % e)
+
+    # ---- 守护文件 ----
+    if os.path.isfile(HWMON_DAEMON):
+        add('daemon_file', '采集守护程序', 'ok', HWMON_DAEMON)
+    else:
+        add('daemon_file', '采集守护程序', 'fail',
+            '未找到 %s，请先部署随包组件。' % HWMON_DAEMON, fixable=True)
+
+    # ---- 提权通道 ----
+    task = daemon_task_status()
+    if not task.get('exists'):
+        add('task', '提权计划任务', 'fail',
+            '未注册「%s」：守护只能以普通权限启动，读不到 MSR / Super I/O。' % HWMON_TASK,
+            fixable=True)
+    elif not task.get('elevated'):
+        add('task', '提权计划任务', 'fail',
+            '任务存在但不符合要求（RunLevel=%s，指向 %s）；需要 RunLevel=Highest 且指向 %s。'
+            % (task.get('runLevel') or '-', task.get('exe') or '-', HWMON_DAEMON),
+            fixable=True)
+    else:
+        add('task', '提权计划任务', 'ok',
+            'RunLevel=Highest，状态 %s，指向 %s' % (task.get('state') or '-',
+                                                   task.get('exe') or '-'))
+
+    # ---- 进程层 ----
+    de = daemon_elevated()
+    if not de.get('running'):
+        add('proc', '采集进程', 'warn', '当前未运行（启动监控时会自动拉起）。', fixable=True)
+    elif de.get('elevated') is True:
+        add('proc', '采集进程', 'ok',
+            'PID %s 运行在提权令牌下。' % ', '.join(str(p) for p in de.get('pids') or []))
+    elif de.get('elevated') is False:
+        add('proc', '采集进程', 'fail',
+            'PID %s 仍在普通权限下运行：能刷新快照、能读显卡，但 CPU / Super I/O 为空。'
+            % ', '.join(str(p) for p in de.get('pids') or []), fixable=True)
+    else:
+        add('proc', '采集进程', 'warn',
+            '无法确认守护进程令牌（%s），可尝试用计划任务重启。' % (de.get('detail') or {}),
+            fixable=True)
+
+    # ---- 传感器枚举 ----
+    hw = read_hwmon()
+    health = hwmon_health(hw, log_change=False)
+    lvl = health.get('level')
+    counts = health.get('counts') or {}
+    detail = ('CPU=%s 项 · Super I/O=%s · 风扇=%s · 控制=%s · GPU=%s · 封装温度=%s°C · 频率=%sMHz'
+              % (counts.get('cpu'), counts.get('superio'), counts.get('fans'),
+                 counts.get('controls'), counts.get('gpu'),
+                 hw.get('cpu_package'), hw.get('cpu_mhz')))
+    add('snapshot', '传感器枚举',
+        {'ok': 'ok', 'degraded': 'fail', 'off': 'warn'}.get(lvl, 'warn'),
+        (health.get('reason') or '') + '｜' + detail,
+        fixable=(lvl != 'ok'))
+
+    # ---- Super I/O 型号（不白名单化，只提示是否已收录）----
+    sio = (hw.get('superio') or '').strip()
+    if sio:
+        known = any(k in sio.upper() for k in KNOWN_SUPERIO)
+        add('superio', 'Super I/O 芯片', 'ok' if known else 'warn',
+            ('%s（监控组件已收录，温控与风扇可直接使用）' % sio) if known else
+            ('%s（已枚举但不在已知列表内；读数若缺失，请「导出硬件检测报告」反馈，'
+             '可据此补支持）' % sio))
+
+    fails = [i for i in items if i['level'] == 'fail']
+    warns = [i for i in items if i['level'] == 'warn']
+    summary = {
+        'level': 'fail' if fails else ('warn' if warns else 'ok'),
+        'fails': len(fails), 'warns': len(warns),
+        'fixable': len([i for i in items if i['fixable']]),
+    }
+    return {'items': items, 'profile': prof, 'health': health,
+            'summary': summary, 'driver': drv_state}
+
+
+def autofix(progress=None, allow_driver=False, wait=45):
+    """按「部署 → 任务 → 进程 → 复检」顺序修掉能自动修的部分。
+
+    驱动安装会弹 UAC 并从官方源下载，因此默认不在自动流程里做，
+    需要调用方显式传 allow_driver=True（界面会先征得用户同意）。
+    """
+    steps = []
+
+    def note(key, title, ok, detail=''):
+        steps.append({'key': key, 'title': title, 'ok': bool(ok),
+                      'detail': detail})
+        log('[自检修复] %s -> %s | %s' % (title, 'OK' if ok else 'FAIL', detail))
+        if progress:
+            try:
+                progress(title, bool(ok), detail)
+            except Exception:
+                pass
+
+    before = selfcheck()
+
+    # 1) 守护程序就位
+    try:
+        dep = ensure_hwmon_deployed()
+        note('deploy', '部署采集守护程序', bool(dep.get('ok')),
+             ('已从随包资源部署到 %s' % os.path.dirname(HWMON_DAEMON))
+             if dep.get('deployed') else
+             (os.path.dirname(HWMON_DAEMON) if dep.get('ok')
+              else str(dep.get('error') or '未知错误')))
+    except Exception as e:
+        note('deploy', '部署采集守护程序', False, repr(e))
+
+    # 2) 提权计划任务
+    try:
+        task = daemon_task_status()
+        if task.get('elevated'):
+            note('task', '提权计划任务', True, '已存在且合规，跳过重注册。')
+        else:
+            r = install_daemon_task(elevate=True)
+            note('task', '注册提权计划任务', bool(r.get('ok')),
+                 ('已注册「%s」（RunLevel=Highest）' % HWMON_TASK) if r.get('ok')
+                 else ('注册失败：%s' % (r.get('error') or '未知错误')))
+    except Exception as e:
+        note('task', '注册提权计划任务', False, repr(e))
+
+    # 3) 重启守护到提权上下文（全局单实例，必须先清场）
+    try:
+        de = daemon_elevated()
+        if de.get('running') and de.get('elevated') is True:
+            note('proc', '采集进程', True,
+                 'PID %s 已在提权上下文运行。'
+                 % ', '.join(str(p) for p in de.get('pids') or []))
+        else:
+            if de.get('running'):
+                k = kill_daemon()
+                note('proc_stop', '结束普通权限实例', bool(k.get('ok')),
+                     'PIDs %s' % (k.get('killed') or []))
+                time.sleep(1.2)
+            r = run_daemon_task()
+            note('proc', '以提权身份启动采集', bool(r.get('ok')),
+                 '已通过计划任务启动（不提权、不弹 UAC）' if r.get('ok')
+                 else ('启动失败：%s' % (r.get('error') or '未知错误')))
+    except Exception as e:
+        note('proc', '以提权身份启动采集', False, repr(e))
+
+    # 4) 驱动（需用户同意）
+    if allow_driver:
+        try:
+            import native_pawnio as _pawnio
+            st = _pawnio.status()
+            if st.get('needed') and not st.get('installed'):
+                r = _pawnio.repair(allow_download=True)
+                note('driver', '安装 PawnIO 驱动', bool(r.get('ok')),
+                     '已安装%s' % ('（需重启生效）' if r.get('reboot') else '')
+                     if r.get('ok') else
+                     ('安装失败：%s' % (r.get('error') or '未知错误')))
+            else:
+                note('driver', '安装 PawnIO 驱动', True, '当前无需安装，跳过。')
+        except Exception as e:
+            note('driver', '安装 PawnIO 驱动', False, repr(e))
+
+    # 5) 等首轮采集后复检
+    deadline = time.time() + max(10, int(wait))
+    while time.time() < deadline:
+        hw = read_hwmon()
+        if hw.get('fresh') and hw.get('ok'):
+            break
+        time.sleep(2)
+
+    after = selfcheck()
+    ok = (after.get('summary') or {}).get('level') != 'fail'
+    return {'ok': ok, 'steps': steps, 'before': before, 'after': after}
+
+
+def selfcheck_report(res=None):
+    """把体检结果渲染成可复制的纯文本（Issue / 反馈用）。"""
+    res = res or selfcheck()
+    prof = res.get('profile') or {}
+    lines = ['== 一键检测报告 ==',
+             '系统：%s %s (%s)' % (prof.get('os') or '-', prof.get('build') or '',
+                              prof.get('arch') or '-'),
+             'CPU：%s（%sC/%sT）' % (prof.get('cpu') or '-', prof.get('cores'),
+                                  prof.get('threads')),
+             '主板：%s' % (prof.get('board') or '-'),
+             'BIOS：%s' % (prof.get('bios') or '-'),
+             '提权计划任务：%s' % HWMON_TASK,
+             '守护程序：%s' % HWMON_DAEMON,
+             '']
+    mark = {'ok': '[OK]  ', 'warn': '[注意]', 'fail': '[异常]'}
+    for it in res.get('items') or []:
+        lines.append('%s %s：%s' % (mark.get(it['level'], '[?]'),
+                                   it['title'], it['detail']))
+    s = res.get('summary') or {}
+    lines.append('')
+    lines.append('汇总：%s（异常 %s 项 / 注意 %s 项 / 可自动修复 %s 项）'
+                 % ({'ok': '全部通过', 'warn': '可用但有提示',
+                     'fail': '存在阻断问题'}.get(s.get('level'), '-'),
+                    s.get('fails'), s.get('warns'), s.get('fixable')))
+    return '\n'.join(lines)
+
+
 def start_hwmon_daemon():
     """启动本机 X99 硬件监控（写 hwmon.json、响应风扇命令的那个程序）。
 
-    它是本机已有的开机自启软件，不属于 Web/Node 依赖；只在用户点击时启动。
+    启动顺序（优先保证提权上下文，否则 CPU/Super I/O 会「假成功」为空）：
+      1. 已有实例在跑 → 直接复用（全局单实例）；
+      2. 计划任务存在且 RunLevel=Highest → 用 schtasks /Run 启动，不提权、不弹 UAC；
+      3. 回退直接 Popen。此时若自身未提权，CPU 温度/风扇仍会读不到，
+         返回值里给出 needsElevation 供界面提示用户注册计划任务。
     """
     dep = ensure_hwmon_deployed()
     p = hwmon_daemon_path()
     if not p:
         return {'ok': False, 'error': dep.get('error') or '未找到 X99 硬件监控程序'}
+
+    running = daemon_running()
+    if running.get('running'):
+        log('采集守护已在运行，复用现有实例: pids=%s' % running.get('pids'))
+        return {'ok': True, 'already': True, 'path': p,
+                'pids': running.get('pids'),
+                'deployed': bool(dep.get('deployed')), 'via': 'existing'}
+
+    task = daemon_task_status()
+    if task.get('elevated'):
+        r = run_daemon_task()
+        if r.get('ok'):
+            return {'ok': True, 'path': p, 'deployed': bool(dep.get('deployed')),
+                    'via': 'task', 'task': HWMON_TASK,
+                    'needsElevation': False}
+
     try:
         subprocess.Popen(
             [p], cwd=os.path.dirname(p),
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL)
-        log('已启动硬件监控守护: %s' % p)
-        return {'ok': True, 'path': p, 'deployed': bool(dep.get('deployed'))}
+        log('已启动硬件监控守护（直接启动，提权=%s）: %s' % (is_admin(), p))
+        return {'ok': True, 'path': p, 'deployed': bool(dep.get('deployed')),
+                'via': 'popen', 'needsElevation': not is_admin(),
+                'task': task}
     except Exception as e:
         return {'ok': False, 'error': str(e)}
 

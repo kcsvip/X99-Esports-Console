@@ -1504,7 +1504,12 @@ class NativeWindow(QMainWindow):
         self.accent = accent
         self.prefs['accent'] = accent
         core.save_prefs({'accent': accent})
-        self.setStyleSheet(theme.qss(accent))
+        _q = theme.qss(accent)
+        self.setStyleSheet(_q)
+        _app = QApplication.instance()
+        if _app is not None:
+            # 顶层弹窗 / 托盘菜单 / 下拉弹层不透传主窗口样式，靠应用级 QSS 兵底
+            _app.setStyleSheet(_q)
         if hasattr(self, 'status_tray'):
             try:
                 self.status_tray.set_accent(accent)
@@ -2957,6 +2962,21 @@ class NativeWindow(QMainWindow):
         b6.clicked.connect(self.copy_diagnostics)
         v.addWidget(self.row(b1, b2, b3, b4, b5, b6, stretch=True))
 
+        self.selfcheck_btn = QPushButton('一键检测并修复（温度 / 风扇读不到）')
+        self.selfcheck_btn.setObjectName('primary')
+        self.selfcheck_btn.setToolTip(
+            '四层自检：系统平台 → PawnIO 驱动 → 提权计划任务 → 传感器枚举，'
+            '并自动修复守护部署、提权任务注册与提权重启。'
+            '换主板 / 换机器 / 重装系统后先点这里。')
+        self.selfcheck_btn.clicked.connect(self.do_selfcheck_fix)
+        v.addWidget(self.selfcheck_btn)
+        self.selfcheck_tip = QLabel(
+            '自检结论不依赖主板型号：换成其他 X99 主板同样适用，'
+            'Super I/O 芯片是否被收录会单独报告。')
+        self.selfcheck_tip.setObjectName('dim')
+        self.selfcheck_tip.setWordWrap(True)
+        v.addWidget(self.selfcheck_tip)
+
         self.upd_open = QPushButton('打开发布页')
         self.upd_open.setObjectName('primary')
         self.upd_open.clicked.connect(self.open_release_page)
@@ -3218,12 +3238,88 @@ class NativeWindow(QMainWindow):
         self._ensured = True
         try:
             if not core.read_hwmon().get('fresh'):
-                r = core.start_hwmon_daemon()
-                core.log('自动启动 X99 硬件监控: %s' % r)
-                if r.get('ok'):
-                    self.hwmon_msg.setText('已自动启动 X99 硬件监控，正在等待首轮采集…')
+                def _run():
+                    # 先自愈提权计划任务，再启动守护：普通权限拉起的守护能跑，
+                    # 但 PawnIO 读不到 MSR，CPU 温度/风扇会是空的（假成功）。
+                    task = self._ensure_daemon_task()
+                    r = core.start_hwmon_daemon()
+                    if r.get('ok') and not r.get('already'):
+                        time.sleep(5)
+                    hw = core.read_hwmon()
+                    r.update({'fresh': hw.get('fresh'),
+                              'health': core.hwmon_health(hw, log_change=False),
+                              'task': task})
+                    return r
+
+                def _done(r):
+                    core.log('自动启动 X99 硬件监控: %s' % r)
+                    health = r.get('health') or {}
+                    if not r.get('ok'):
+                        self.hwmon_msg.setText(
+                            '硬件监控启动失败：%s' % (r.get('error') or '未知原因'))
+                    elif health.get('level') == 'degraded':
+                        self.hwmon_msg.setText(
+                            '监控已启动，但未枚举到 CPU / Super I/O（%s）。'
+                            '采集守护需要管理员权限，请在「数据源与兼容性」里'
+                            '注册采集任务后重试。'
+                            % (health.get('reason') or ''))
+                    elif r.get('fresh'):
+                        self.hwmon_msg.setText('已自动启动 X99 硬件监控，数据已恢复实时。')
+                    else:
+                        self.hwmon_msg.setText(
+                            '已自动启动 X99 硬件监控，正在等待首轮采集…')
+
+                self.bg(_run, _done)
         except Exception as e:
             core.log('自动启动硬件监控异常: %r' % e)
+
+    def _ensure_daemon_task(self):
+        """确保承载提权的采集计划任务存在；缺失时提权注册一次（仅一次 UAC）。
+
+        X99硬件监控.exe 经 PawnIO 读 MSR / Super I/O，而 PawnIO 设备对象
+        （ROOT\\PAWNIO\\0000）只给 SYSTEM 与 Administrators 完全访问权。
+        用 RunLevel=Highest 的计划任务承载提权，控制台自身保持普通权限：
+        注册时弹一次 UAC，之后由任务计划服务发放提权令牌，不再打扰。
+        """
+        try:
+            st = core.daemon_task_status()
+        except Exception as e:
+            core.log('查询采集任务状态异常: %r' % e)
+            return {'elevated': False, 'error': repr(e)}
+        if st.get('elevated'):
+            return st
+        prefs = core.load_prefs()
+        if prefs.get('daemonTaskDeclined') and not core.is_admin():
+            core.log('此前已拒绝注册采集任务，跳过 UAC 提权')
+            return st
+        core.log('采集计划任务缺失或不合规，准备注册: %s' % st)
+        r = core.install_daemon_task(elevate=not core.is_admin())
+        core.log('注册采集计划任务结果: %s' % r)
+        if not r.get('ok'):
+            # 记住一次拒绝 / 失败，避免每次启动都弹 UAC
+            if not core.is_admin():
+                core.save_prefs({'daemonTaskDeclined': True})
+            return st
+        core.save_prefs({'daemonTaskDeclined': False})
+        # 之前是普通权限起的实例，必须换成提权实例才能真正读到 CPU / 风扇
+        self._restart_daemon_as_elevated()
+        return r.get('task') or st
+
+    def _restart_daemon_as_elevated(self):
+        """结束普通权限的旧实例，改由计划任务以提权身份重启守护。
+
+        守护程序是全局单实例，不清场新任务会因「已有实例在跑」直接退出。
+        """
+        try:
+            if core.daemon_running().get('running'):
+                core.kill_daemon()
+                time.sleep(1.2)
+            r = core.run_daemon_task()
+            core.log('以提权身份重启采集守护: %s' % r)
+            return r
+        except Exception as e:
+            core.log('重启采集守护异常: %r' % e)
+            return {'ok': False, 'error': repr(e)}
         try:
             if not self.daemons.periph_running():
                 self.daemons.periph_command({'enabled': True})
@@ -3683,7 +3779,7 @@ class NativeWindow(QMainWindow):
 
     def pick_color(self, idx):
         cur = QColor(self.rgb_state['colors'][idx])
-        c = QColorDialog.getColor(cur, self, '选择颜色 %s' % (idx + 1))
+        c = pick_color_dialog(self, cur, '选择颜色 %s' % (idx + 1))
         if c.isValid():
             self.rgb_state['colors'][idx] = c.name()
             self._clear_preset()
@@ -3758,7 +3854,7 @@ class NativeWindow(QMainWindow):
 
     # ---------------- 交互：动态特效 ----------------
     def pick_live_color(self):
-        c = QColorDialog.getColor(QColor(self.live_color), self, '选择律动基色')
+        c = pick_color_dialog(self, QColor(self.live_color), '选择律动基色')
         if c.isValid():
             self.live_color = c.name()
             self.live_color_btn.setStyleSheet(
@@ -4178,6 +4274,8 @@ class NativeWindow(QMainWindow):
         self.hwmon_btn.setEnabled(False)
 
         def _run():
+            # 手动启动同样先保证提权任务存在，否则只能读到 GPU 温度
+            self._ensure_daemon_task()
             r = core.start_hwmon_daemon()
             if not r.get('ok'):
                 return r
@@ -4206,6 +4304,133 @@ class NativeWindow(QMainWindow):
 
         self.bg(_run, _done)
 
+    # ---------------- 一键检测并修复（设置关于 → 数据源与兼容性） ----------------
+    def do_selfcheck_fix(self):
+        """四层自检 + 自动修复，结果一次性展示，可复制 / 导出报告。"""
+        box = QMessageBox(self)
+        box.setWindowTitle('一键检测并修复')
+        box.setText(
+            '将对本机做一次完整自检：\n'
+            '① 系统与平台（系统版本 / CPU / 主板 / BIOS）\n'
+            '② PawnIO 内核驱动状态\n'
+            '③ 提权计划任务与采集进程令牌\n'
+            '④ 传感器枚举（CPU 温度 / Super I/O / 风扇 / 控制通道）\n\n'
+            '检测后会自动修复：部署采集守护程序、注册提权计划任务、'
+            '结束普通权限实例并以提权身份重启采集。\n'
+            '注册任务 / 提权启动可能出现 UAC 授权提示，点「是」即可。\n\n'
+            '若判定缺少 PawnIO 驱动，会单独再问你一次是否安装（从官方源下载）。\n\n'
+            '是否继续？')
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.Yes)
+        box.setStyleSheet(self._dialog_qss())
+        theme.style_top_level(box, self.accent)
+        if box.exec() != QMessageBox.Yes:
+            return
+
+        self.selfcheck_btn.setEnabled(False)
+        self.selfcheck_btn.setText('正在检测并修复（约 20~60 秒）…')
+        self.pawnio_status.setText('一键检测：正在采集系统信息并检查驱动 / 任务 / 进程…')
+        self.notify('一键检测已开始')
+        core.log('用户触发一键检测并修复')
+
+        def _run():
+            try:
+                return core.autofix(allow_driver=False, wait=45)
+            except Exception as e:
+                return {'ok': False, 'steps': [],
+                        'error': '%r\n%s' % (e, traceback.format_exc())}
+
+        def _done(r):
+            self.selfcheck_btn.setEnabled(True)
+            self.selfcheck_btn.setText('一键检测并修复（温度 / 风扇读不到）')
+            try:
+                self.refresh_pawnio_status()
+            except Exception:
+                pass
+            self._show_selfcheck_result(r)
+
+        self.bg(_run, _done)
+
+    def _show_selfcheck_result(self, r):
+        if r.get('error') and not r.get('after'):
+            self.pawnio_status.setText('一键检测失败：%s' % r.get('error'))
+            msgbox('一键检测失败：\n%s' % r.get('error'))
+            return
+        after = r.get('after') or {}
+        summary = after.get('summary') or {}
+        steps = r.get('steps') or []
+        level = summary.get('level')
+        head = {'ok': '全部通过：CPU 温度 / Super I/O / 风扇通道均正常。',
+                'warn': '可用，但存在需要留意的项目（见下方「[注意]」）。',
+                'fail': '仍存在阻断问题（见下方「[异常]」），按说明处理后可重试。'
+                }.get(level, '检测完成。')
+
+        lines = [head, '']
+        lines.append('== 自动修复步骤 ==')
+        if steps:
+            for st in steps:
+                lines.append('%s %s%s'
+                             % ('[成功]' if st.get('ok') else '[失败]',
+                                st.get('title'),
+                                ('：%s' % st['detail']) if st.get('detail') else ''))
+        else:
+            lines.append('（未执行修复动作）')
+        lines.append('')
+        lines.append(core.selfcheck_report(after))
+        driver = (after.get('driver') or {})
+        if driver.get('needed') and not driver.get('installed'):
+            lines.append('')
+            lines.append('提示：尚缺 PawnIO 驱动。可在「数据源与兼容性」点'
+                         '「检测 / 安装 PawnIO 驱动」，或直接重跑本功能并允许安装。')
+        text = '\n'.join(lines)
+
+        if level == 'ok':
+            self.pawnio_status.setText('一键检测：全部通过，提权采集与传感器枚举均正常。')
+        else:
+            self.pawnio_status.setText(
+                '一键检测：异常 %s 项 / 注意 %s 项。详见「一键检测并修复」结果窗口。'
+                % (summary.get('fails'), summary.get('warns')))
+        core.log('一键检测完成: level=%s fails=%s warns=%s'
+                 % (level, summary.get('fails'), summary.get('warns')))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle('一键检测并修复 · 结果')
+        dlg.setWindowIcon(make_icon())
+        self._style_dialog(dlg)
+        dlg.setMinimumSize(820, 620)
+        v = QVBoxLayout(dlg)
+        tip = QLabel('下面是从本机实采的结论，换其他 X99 主板同样适用。'
+                     '需要反馈问题时点「复制报告」，提交前请自行删除主机名 / 用户名。')
+        tip.setObjectName('dim')
+        tip.setWordWrap(True)
+        v.addWidget(tip)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setPlainText(text)
+        view.setStyleSheet(
+            'QPlainTextEdit { background:#0a0d13; color:#cdd6e6; '
+            'font-family:Consolas,monospace; font-size:11px; border:1px solid #2b3242; }')
+        v.addWidget(view, 1)
+        row = QHBoxLayout()
+        b_copy = QPushButton('复制报告')
+        b_copy.clicked.connect(lambda: (
+            QApplication.clipboard().setText(text),
+            self.notify('检测报告已复制到剪贴板')))
+        b_tree = QPushButton('导出硬件检测报告')
+        b_tree.setObjectName('ghost')
+        b_tree.setToolTip('当温度/风扇仍读不到时，导出 LHM 原生硬件树反馈')
+        b_tree.clicked.connect(lambda: (dlg.accept(), self.do_export_hw_report()))
+        b_retry = QPushButton('再检测一次')
+        b_retry.setObjectName('ghost')
+        b_retry.clicked.connect(lambda: (dlg.accept(), self.do_selfcheck_fix()))
+        b_close = QPushButton('关闭')
+        b_close.clicked.connect(dlg.accept)
+        row.addStretch(1)
+        row.addWidget(b_copy); row.addWidget(b_tree)
+        row.addWidget(b_retry); row.addWidget(b_close)
+        v.addLayout(row)
+        dlg.exec()
+
     # ---------------- PawnIO 内核驱动（LHM 0.9.5+ 依赖） ----------------
     def refresh_pawnio_status(self):
         try:
@@ -4230,6 +4455,8 @@ class NativeWindow(QMainWindow):
                     '以管理员身份静默安装？（2.2.0 官方签名版，返回码 3010 按成功处理）')
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.setDefaultButton(QMessageBox.Yes)
+        box.setStyleSheet(self._dialog_qss())
+        theme.style_top_level(box, self.accent)
         if box.exec() != QMessageBox.Yes:
             self.pawnio_status.setText(
                 '已取消。也可自行从 pawnio.eu 下载 PawnIO_setup.exe，'
@@ -4270,7 +4497,7 @@ class NativeWindow(QMainWindow):
             dlg = QDialog(self)
             dlg.setWindowTitle('硬件检测报告 · 可复制提交到 Issue')
             dlg.setWindowIcon(make_icon())
-            dlg.setStyleSheet(self._dialog_qss())
+            self._style_dialog(dlg)
             dlg.setMinimumSize(760, 560)
             v = QVBoxLayout(dlg)
             tip = QLabel('下面是 LibreHardwareMonitor 原生探测结果 + 数据快照。'
@@ -4411,7 +4638,15 @@ class NativeWindow(QMainWindow):
             '\nQDialog { background: #0d1016; color: #e9ecf4; }\n'
             'QDialog QLabel { color: #dfe4ee; }\n'
             'QDialog QLabel#dim { color: #9aa3b5; }\n'
-            'QDialog QCheckBox { color: #c9d0dc; }\n')
+            'QDialog QCheckBox { color: #c9d0dc; }\n'
+            'QDialog QPlainTextEdit, QDialog QTextEdit { background: #0b0e14;'
+            ' border: 1px solid #212632; border-radius: 6px; color: #dfe4ee; }\n'
+            'QDialog QPushButton { min-height: 18px; }\n')
+
+    def _style_dialog(self, dlg):
+        """弹窗是独立顶层窗口：样式表 + 深色调色板 + 深色标题栏都要单独补。"""
+        theme.style_top_level(dlg, self.accent, self._dialog_qss())
+        return dlg
 
     def maybe_show_welcome(self):
         """首次启动展示作者 / 捐赠说明，之后只在偏好里记录一次。"""
@@ -4426,7 +4661,7 @@ class NativeWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle('欢迎使用 ' + brandmod.APP_NAME)
         dlg.setWindowIcon(make_icon())
-        dlg.setStyleSheet(self._dialog_qss())
+        self._style_dialog(dlg)
         dlg.setFixedSize(520, 430)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(20, 18, 20, 16)
@@ -4500,7 +4735,7 @@ class NativeWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle('支持 %s · 捐赠' % up.APP_AUTHOR)
         dlg.setWindowIcon(make_icon())
-        dlg.setStyleSheet(self._dialog_qss())
+        self._style_dialog(dlg)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(14, 14, 14, 14)
         v.setSpacing(9)
@@ -4591,7 +4826,7 @@ class NativeWindow(QMainWindow):
         dlg = QDialog(self)
         dlg.setWindowTitle('捐赠名单 · 由开源社区维护')
         dlg.setWindowIcon(make_icon())
-        dlg.setStyleSheet(self._dialog_qss())
+        self._style_dialog(dlg)
         dlg.setMinimumSize(500, 430)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(16, 14, 16, 12)
@@ -4772,6 +5007,8 @@ class NativeWindow(QMainWindow):
         box.setStandardButtons(QMessageBox.StandardButton.Yes |
                                QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        box.setStyleSheet(self._dialog_qss())
+        theme.style_top_level(box, self.accent)
         if box.exec() == QMessageBox.StandardButton.Yes:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
@@ -4791,11 +5028,85 @@ class NativeWindow(QMainWindow):
 # 单实例信号 / main
 # ---------------------------------------------------------------------------
 def msgbox(text):
+    """通知类弹框：有 Qt 实例时走深色主题消息框，否则回退到 Win32。"""
+    app = QApplication.instance()
+    if app is not None:
+        try:
+            box = QMessageBox()
+            box.setWindowTitle(brandmod.APP_NAME)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setText(str(text))
+            box.setStandardButtons(QMessageBox.Ok)      # 先建出按钮，才能改成中文「确定」
+            box.setStyleSheet(app.styleSheet() +
+                              '\nQMessageBox { background: #0d1016; }\n'
+                              'QMessageBox QLabel { color: #dfe4ee; font-size: 12px; }\n')
+            theme.style_top_level(box, '#ff3b30')
+            box.exec()
+            return
+        except Exception:
+            pass
     try:
         import ctypes
         ctypes.windll.user32.MessageBoxW(0, str(text), brandmod.APP_NAME, 0x40)
     except Exception:
         pass
+
+
+def install_qt_translations(app):
+    """加载 Qt 自带中文翻译，让内置对话框（QColorDialog / QFileDialog 等）
+    的标准按钮显示中文，而不是 OK / Cancel / Pick Screen Color。"""
+    loaded = []
+    try:
+        tr_mod = __import__('PySide6.QtCore', fromlist=['QTranslator', 'QLibraryInfo'])
+        QTranslator = tr_mod.QTranslator
+        QLibraryInfo = tr_mod.QLibraryInfo
+        try:
+            base = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        except Exception:
+            base = QLibraryInfo.location(QLibraryInfo.TranslationsPath)
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [base,
+                 os.path.join(os.path.dirname(sys.executable), '_internal',
+                              'PySide6', 'translations'),
+                 os.path.join(here, 'PySide6', 'translations'),
+                 os.path.join(here, 'translations')]
+        for name in ('qtbase_zh_CN', 'qt_zh_CN'):
+            tr = QTranslator(app)
+            for d in cands:
+                if d and os.path.isdir(d) and tr.load(name, d):
+                    app.installTranslator(tr)
+                    loaded.append(os.path.join(d, name))
+                    break
+        app._wb_translators = loaded          # 防 GC
+        core.log('Qt 中文翻译: %s' % (loaded or '未找到 qtbase_zh_CN.qm'))
+    except Exception as e:
+        core.log('Qt 中文翻译加载失败: %r' % (e,))
+    return loaded
+
+
+def pick_color_dialog(parent, initial, title):
+    """取色对话框：走主题 + 强制中文化，避免露出 Qt 英文按钮。"""
+    try:
+        dlg = QColorDialog(initial if initial is not None else QColor('#ff3b30'), parent)
+        dlg.setWindowTitle(title)
+        try:
+            dlg.setOption(QColorDialog.ColorDialogOption.DontUseNativeDialog, True)
+        except Exception:
+            pass
+        try:
+            if isinstance(parent, NativeWindow):
+                parent._style_dialog(dlg)
+            else:
+                theme.style_top_level(dlg, '#ff3b30')
+        except Exception:
+            pass
+        theme.localize_deep(dlg)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return dlg.currentColor()
+        return None
+    except Exception as e:
+        core.log('pick_color_dialog 回退: %r' % (e,))
+        return QColorDialog.getColor(initial, parent, title)
 
 
 def signal_existing():
@@ -4831,7 +5142,9 @@ def main():
     app.setApplicationName(brandmod.APP_NAME)
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(make_icon())
+    install_qt_translations(app)       # 内置对话框按钮中文化（OK/Cancel → 确定/取消）
     win = NativeWindow()
+    app.setStyleSheet(win.styleSheet())
     win.show()
     app.aboutToQuit.connect(win.cleanup)
     smoke = int(os.environ.get('WB_NATIVE_SMOKE_MS', '0') or 0)

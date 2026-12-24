@@ -26,8 +26,8 @@ import datetime
 
 import native_core as core
 
-TASK_OLD = 'X99控制台-硬件监控'
-TASK_NEW = 'SYSTEM CONTROL-硬件监控'
+TASK_OLD = core.HWMON_TASK_OLD
+TASK_NEW = core.HWMON_TASK
 FLAG_NAME = 'legacy-migration.json'
 BACKUP_DIR = os.path.join(core.HW_DATA, 'legacy')
 # 旧 data 里值得留档的用户配置（其余为自动生成，可弃）
@@ -54,30 +54,27 @@ def _ps_quote(s):
     return "'" + str(s).replace("'", "''") + "'"
 
 
-def _task_script():
-    """生成 PowerShell：删旧任务、建指向新 exe 的同名新任务，返回 JSON。"""
-    exe = os.path.join(core.DATA_ROOT, 'hwmon', 'X99硬件监控.exe')
-    return (
-        "$old = %s; $new = %s; $exe = %s; "
-        "$r = @{'old'=0; 'new'=0; 'deleted'=$false; 'created'=$false; 'error'=''}; "
-        "try {\n"
-        "  $t = Get-ScheduledTask -TaskName $old -ErrorAction SilentlyContinue;\n"
-        "  if ($t) { $r.old = 1; Unregister-ScheduledTask -TaskName $old -Confirm:$false -ErrorAction Stop; $r.deleted = $true }\n"
-        "} catch { $r.error = ('del: ' + $_.Exception.Message) }\n"
-        "try {\n"
-        "  $a = New-ScheduledTaskAction -Execute ('\"' + $exe + '\"');\n"
-        "  $tr = New-ScheduledTaskTrigger -AtLogOn;\n"
-        "  $tr.Delay = 'PT20S';\n"
-        "  $p = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) "
-        "-LogonType Interactive -RunLevel Highest;\n"
-        "  $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 72) "
-        "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;\n"
-        "  Register-ScheduledTask -TaskName $new -Action $a -Trigger $tr -Principal $p "
-        "-Settings $s -Force -ErrorAction Stop | Out-Null; $r.created = $true\n"
-        "} catch { $r.error = ($r.error + ' new: ' + $_.Exception.Message) }\n"
+def _retire_old_task():
+    """删除历史任务名（若存在）。
+
+    新任务的注册统一交给 core.install_daemon_task（RunLevel=Highest、
+    AtLogOn+20s、IgnoreNew 多实例策略），避免迁移与运行时各写一套任务定义
+    导致两边配置分叉——这正是重装后「任务不存在、守护被普通权限拉起」的来源。
+    """
+    script = (
+        "$r = @{'old'=0;'deleted'=$false;'error'=''}; "
+        "try { $t = Get-ScheduledTask -TaskName %s -ErrorAction SilentlyContinue; "
+        "  if ($t) { $r.old = 1; "
+        "    Unregister-ScheduledTask -TaskName %s -Confirm:$false -ErrorAction Stop; "
+        "    $r.deleted = $true } "
+        "} catch { $r.error = $_.Exception.Message }; "
         "$r | ConvertTo-Json -Compress"
-        % (_ps_quote(TASK_OLD), _ps_quote(TASK_NEW), _ps_quote(exe))
+        % (_ps_quote(TASK_OLD), _ps_quote(TASK_OLD))
     )
+    try:
+        return core.ps_run(script, timeout=45)
+    except Exception as e:
+        return {'error': '删除旧计划任务异常: %r' % e}
 
 
 def _stop_legacy_processes():
@@ -186,7 +183,13 @@ def run(force=False):
 
         # 5. 计划任务改名并指向新 exe（必须先成功，才动旧目录）
         try:
-            task = core.ps_run(_task_script(), timeout=45)
+            task = _retire_old_task()
+            inst = core.install_daemon_task(elevate=True)
+            task['new'] = 1 if inst.get('ok') else 0
+            task['created'] = bool(inst.get('ok'))
+            if not inst.get('ok'):
+                task['error'] = (str(task.get('error') or '') +
+                                 ' new: ' + str(inst.get('error') or '')).strip()
         except Exception as e:
             task = {'error': '计划任务操作异常: %r' % e}
         result['steps']['task'] = task

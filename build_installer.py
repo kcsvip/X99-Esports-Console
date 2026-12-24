@@ -322,13 +322,43 @@ begin
               'SYSTEM\CurrentControlSet\Services\PawnIO');
 end;
 
+{ 采集守护（X99硬件监控.exe）经 PawnIO 读 MSR / Super I/O，而 PawnIO
+  设备对象只授权给 SYSTEM 与 Administrators。用 RunLevel=Highest 的计划任务
+  承载提权：安装器本身是管理员，覆盖安装时在此直接重建任务；全新安装时
+  守护程序尚未部署，注册在此跳过，由客户端首次启动时一次性提权注册。
+  控制台自身始终以普通权限运行，避免整界面提权。 }
+procedure RegisterMonitorTask();
+var
+  Exe, Name, Args: string;
+  Rc: Integer;
+  Ok: Boolean;
+begin
+  Name := 'SYSTEM CONTROL-硬件监控';
+  Exe := ExpandConstant('{localappdata}\SYSTEM CONTROL\hwmon\X99硬件监控.exe');
+  if not FileExists(Exe) then
+  begin
+    Log('hwmon 尚未部署，跳过采集任务注册（客户端首次启动时会注册）: ' + Exe);
+    Exit;
+  end;
+  Args := '/Create /F /TN "' + Name + '" /SC ONLOGON /RL HIGHEST ' +
+          '/DELAY 0000:20 /TR "\"' + Exe + '\""';
+  Ok := Exec('schtasks.exe', Args, '', SW_HIDE, ewWaitUntilTerminated, Rc);
+  if Ok and (Rc = 0) then
+    Log('采集守护计划任务已注册（RunLevel=Highest）: ' + Name)
+  else
+    Log('采集守护计划任务注册失败 rc=' + IntToStr(Rc) + ' cmd=' + Args);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   SetupPath, Msg: string;
   Rc: Integer;
   Launched: Boolean;
 begin
-  if (CurStep <> ssPostInstall) or (not WizardIsTaskSelected('pawnio')) then Exit;
+  if CurStep <> ssPostInstall then Exit;
+  { 先重建提权采集任务：与 PawnIO 勾选项无关，升级安装时尤其需要 }
+  RegisterMonitorTask();
+  if not WizardIsTaskSelected('pawnio') then Exit;
   if (not LhmRequiresPawnIO()) or PawnIoPresent() then Exit;
 
   SetupPath := ExpandConstant('{app}\PawnIO_setup.exe');
