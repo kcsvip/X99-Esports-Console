@@ -112,6 +112,51 @@ RGB_ZONES = [4, 8, 16, 32, 64]
 RGB_ZONE_NAMES = {4: 'ARGB 风扇 1', 8: 'ARGB 风扇 2', 16: 'ARGB 风扇 3',
                   32: 'ARGB 风扇 4', 64: 'ARGB 排针 5'}
 
+# ---------------------------------------------------------------------------
+# 关机 / 注销保护
+# ---------------------------------------------------------------------------
+# 关机流程启动后本进程可能仍在采集，此时 CreateProcess 会失败（典型
+# 0xc0000142 STATUS_DLL_INIT_FAILED），而子进程默认错误模式会让系统弹出
+# 「powershell.exe - 应用程序错误」对话框，把关机卡住等人点「确定」。
+# 所以这里做两件事：
+#   1. 把本进程错误模式设为「不弹框」，之后创建的子进程继承该模式；
+#   2. 维护全局关机标志，关机开始后所有外部采集入口直接短路。
+SEM_FAILCRITICALERRORS = 0x0001
+SEM_NOGPFAULTERRORBOX = 0x0002
+SEM_NOOPENFILEERRORBOX = 0x8000
+
+_SHUTTING_DOWN = threading.Event()
+
+
+def _suppress_error_dialogs():
+    """关掉本进程及此后创建子进程的系统错误弹窗（0xc0000142 之类）。"""
+    try:
+        ctypes.windll.kernel32.SetErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)
+    except Exception:
+        pass
+
+
+_suppress_error_dialogs()
+
+
+def mark_shutting_down(reason='系统关机 / 注销'):
+    """系统开始关机或注销：停止一切采集，不再拉起任何子进程。"""
+    if not _SHUTTING_DOWN.is_set():
+        _SHUTTING_DOWN.set()
+        log('检测到%s，已停止全部后台采集' % reason)
+
+
+def is_shutting_down():
+    return _SHUTTING_DOWN.is_set()
+
+
+def clear_shutting_down():
+    """关机 / 注销被用户取消，恢复采集。"""
+    if _SHUTTING_DOWN.is_set():
+        _SHUTTING_DOWN.clear()
+        log('关机已取消，恢复采集')
+
 # 与 Web 版 index.html 完全一致的 JIGUANG ARGB V2 硬件模式表
 RGB_MODES = [
     (17, '静态单色'), (18, '呼吸'), (20, '循环跑动'), (21, '随机闪烁'),
@@ -294,6 +339,9 @@ def ps_run(script, timeout=20):
     用 -EncodedCommand（UTF-16LE base64）传递，彻底避开命令行中文编码问题。
     """
     with _PS_LOCK:
+        if _SHUTTING_DOWN.is_set():
+            # 关机阶段再起 powershell 只会得到一个起不来的进程 + 系统错误弹窗
+            raise RuntimeError('系统正在关机，已跳过采集')
         enc = base64.b64encode(_ps_wrap(script).encode('utf-16le')).decode('ascii')
         proc = subprocess.run(
             ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',

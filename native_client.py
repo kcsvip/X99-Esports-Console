@@ -23,7 +23,8 @@ import native_migrate as migrate
 
 try:
     from PySide6.QtCore import (Qt, QUrl, QTimer, QSettings, QThread, Signal,
-                                QCoreApplication, QPoint, QRect, QSize)
+                                QCoreApplication, QPoint, QRect, QSize,
+                                QAbstractNativeEventFilter)
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtGui import (QColor, QIcon, QPixmap, QPainter, QFont, QPen,
                                QBrush, QDesktopServices, QLinearGradient,
@@ -1202,6 +1203,9 @@ class NativeWindow(QMainWindow):
         self._tasks = []
         self._running = {}     # 同类后台任务防重入
         self._force_quit = False
+        self._system_shutdown = False      # 系统关机 / 注销中，见 prepare_system_shutdown
+        self._shutdown_confirmed = False   # 已收到 WM_ENDSESSION，关机成定局
+        self._paused_timers = []           # 关机时暂停的定时器，取消关机后恢复
         self.metrics = {}
         self.telemetry = {}
         self._power_name = '读取中…'
@@ -3127,11 +3131,56 @@ class NativeWindow(QMainWindow):
             s.disconnected.connect(s.deleteLater)
 
     def closeEvent(self, e):
-        if self._force_quit:
+        if self._force_quit or self._system_shutdown:
             e.accept()
             return
         e.ignore()
         self.hide_to_tray()
+
+    def prepare_system_shutdown(self):
+        """系统关机 / 注销：停掉全部采集与定时器，别在关机阶段再拉子进程。"""
+        if self._system_shutdown:
+            return
+        self._system_shutdown = True
+        self._force_quit = True            # 关机时不允许再走「隐藏到托盘」
+        self._shutdown_confirmed = False
+        try:
+            core.mark_shutting_down()
+        except Exception:
+            pass
+        self._paused_timers = [t for t in list(self.__dict__.values())
+                               if isinstance(t, QTimer) and t.isActive()]
+        for t in self._paused_timers:
+            try:
+                t.stop()
+            except Exception:
+                pass
+        # 用户可能点了关机又取消：30 秒内没等到 WM_ENDSESSION 就恢复采集
+        QTimer.singleShot(30000, self.resume_after_shutdown_cancel)
+
+    def confirm_system_shutdown(self):
+        """收到 WM_ENDSESSION(wParam=1)，关机已成定局，不再恢复。"""
+        self._shutdown_confirmed = True
+
+    def resume_after_shutdown_cancel(self):
+        if not self._system_shutdown or self._shutdown_confirmed:
+            return
+        self._system_shutdown = False
+        self._force_quit = False
+        try:
+            core.clear_shutting_down()
+        except Exception:
+            pass
+        for t in getattr(self, '_paused_timers', []):
+            try:
+                t.start()
+            except Exception:
+                pass
+        self._paused_timers = []
+        try:
+            core.log('关机被取消，已恢复后台采集')
+        except Exception:
+            pass
 
     def quit_app(self):
         if self._force_quit:
@@ -3164,10 +3213,11 @@ class NativeWindow(QMainWindow):
                         w.wait(60000)   # 迁移含回收站操作，给足时间完成
                 except Exception:
                     pass
+        _wait_ms = 1500 if self._system_shutdown else 15000
         for t in list(getattr(self, '_tasks', [])):
             try:
                 if t.isRunning():
-                    t.wait(15000)
+                    t.wait(_wait_ms)
             except Exception:
                 pass
         try:
@@ -5025,10 +5075,62 @@ class NativeWindow(QMainWindow):
 
 
 # ---------------------------------------------------------------------------
+# 关机 / 注销拦截
+# ---------------------------------------------------------------------------
+try:
+    import ctypes as _ct
+    import ctypes.wintypes as _wt
+
+    class _WinMSG(_ct.Structure):
+        _fields_ = [('hwnd', _wt.HWND), ('message', _wt.UINT),
+                    ('wParam', _wt.WPARAM), ('lParam', _wt.LPARAM),
+                    ('time', _wt.DWORD), ('pt', _wt.POINT)]
+except Exception:                                    # 非 Windows 直接跳过
+    _WinMSG = None
+
+
+class _SessionEndFilter(QAbstractNativeEventFilter):
+    """拦 Windows 关机 / 注销通知，先把采集停掉再放行。
+
+    关机时 closeEvent 只是隐藏到托盘，进程会带着一堆定时器活到被系统强杀；
+    这段时间里任何一次采集都会重新拉起 powershell.exe，创建失败就弹出系统
+    「应用程序错误（0xc0000142）」框。所以要在 WM_QUERYENDSESSION 阶段收手。
+    """
+
+    WM_QUERYENDSESSION = 0x0011
+    WM_ENDSESSION = 0x0016
+
+    def __init__(self, win):
+        super().__init__()
+        self._win = win
+
+    def nativeEventFilter(self, event_type, message):
+        try:
+            if _WinMSG is not None and bytes(event_type) in (
+                    b'windows_generic_MSG', b'windows_dispatcher_MSG'):
+                msg = _WinMSG.from_address(int(message))
+                if msg.message == self.WM_QUERYENDSESSION:
+                    self._win.prepare_system_shutdown()
+                elif msg.message == self.WM_ENDSESSION:
+                    if msg.wParam:
+                        self._win.prepare_system_shutdown()
+                        self._win.confirm_system_shutdown()
+                    else:                       # 关机被取消
+                        self._win.resume_after_shutdown_cancel()
+        except Exception:
+            pass
+        return False, 0
+
+
+# ---------------------------------------------------------------------------
 # 单实例信号 / main
 # ---------------------------------------------------------------------------
 def msgbox(text):
     """通知类弹框：有 Qt 实例时走深色主题消息框，否则回退到 Win32。"""
+    if core.is_shutting_down():
+        # 关机流程中弹框只会把关机卡住等人点确定，直接记日志
+        core.log('关机流程中，跳过弹框：%s' % text)
+        return
     app = QApplication.instance()
     if app is not None:
         try:
@@ -5145,6 +5247,9 @@ def main():
     install_qt_translations(app)       # 内置对话框按钮中文化（OK/Cancel → 确定/取消）
     win = NativeWindow()
     app.setStyleSheet(win.styleSheet())
+    # 关机 / 注销先停采集：否则关机阶段拉起 powershell 失败会弹 0xc0000142
+    session_end_filter = _SessionEndFilter(win)
+    app.installNativeEventFilter(session_end_filter)
     win.show()
     app.aboutToQuit.connect(win.cleanup)
     smoke = int(os.environ.get('WB_NATIVE_SMOKE_MS', '0') or 0)

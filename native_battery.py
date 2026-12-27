@@ -134,6 +134,12 @@ def engine_info():
 
 def _run(exe, arg, timeout):
     """GUI 子系统程序把 UTF-8 文本写到 stdout 管道；用 PIPE 捕获即可。"""
+    try:
+        from native_core import is_shutting_down
+    except ImportError:
+        is_shutting_down = None
+    if is_shutting_down is not None and is_shutting_down():
+        raise RuntimeError('系统正在关机，已跳过采集')
     proc = subprocess.run(
         [exe, arg], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         timeout=timeout, creationflags=CREATE_NO_WINDOW)
